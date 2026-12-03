@@ -14,8 +14,8 @@ from zoneinfo import ZoneInfo
 
 
 def label_text(value: str, width: int) -> str:
-    value = value.translate(str.maketrans({"°": " deg ", "³": "3", "×": "x"}))
-    value = re.sub(r'[^\x20-\x7e]|["\\]', " ", value)
+    value = value.replace("℃", "°C").replace("×", "x")
+    value = re.sub(r'[^\x20-\x7e°³]|["\\]', " ", value)
     value = " ".join(value.split())
     return value if len(value) <= width else value[:width - 3].rstrip() + "..."
 
@@ -45,34 +45,33 @@ def render_test_label(job: dict, gap: Decimal) -> bytes:
         raise ValueError("Manufacturing time must include a timezone")
     made_at = made_at.astimezone(ZoneInfo("Asia/Kolkata"))
     weight = data["weight"]
-    commands = ["SIZE 75 mm,48 mm", f"GAP {gap:f} mm,0 mm", "DIRECTION 1", "CLS"]
+    commands = ["SIZE 75 mm,48 mm", f"GAP {gap:f} mm,0 mm", "DIRECTION 1", "CODEPAGE 1252", "CLS"]
 
-    def text(y: int, value: str, font: int = 2, width: int = 28) -> None:
-        commands.append(f'TEXT 32,{y},"{font}",0,1,1,"{label_text(value, width)}"')
+    def text(y: int, value: str, *, x: int = 32, font: int = 2, width: int = 28) -> None:
+        commands.append(f'TEXT {x},{y},"{font}",0,1,1,"{label_text(value, width)}"')
 
     text(30, data["manufacturerName"], font=3, width=21)
     text(68, data["productName"])
     text(103, serial_no, font=3, width=21)
     text(146, f'SKU: {data["sku"]}')
-    text(176, f'Lot: {data["lotNo"]}')
-    text(206, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
-    text(236, made_at.strftime("Made: %d %b %y %H:%M IST"))
+    text(176, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
+    text(206, made_at.strftime("Made: %d %b %y %H:%M IST"))
 
     specs = {spec["code"]: spec["value"] for spec in data.get("specifications", [])}
-    grade = " / ".join(
-        specs[key] for key in ("classification_temperature", "density") if key in specs
-    )
-    if grade:
-        text(274, grade, width=44)
-    size = " x ".join(
-        specs[key] for key in ("length", "width", "thickness") if key in specs
-    )
-    if size:
-        text(303, size, width=44)
+    # Two columns below the QR code, including its clear margin.
+    for code, label, x, y in (
+        ("classification_temperature", "Temperature", 32, 244),
+        ("density", "Density", 312, 244),
+        ("length", "Length", 32, 274),
+        ("width", "Width", 312, 274),
+        ("thickness", "Thickness", 32, 304),
+    ):
+        if specs.get(code):
+            text(y, f"{label}: {specs[code]}", x=x, width=22)
 
     text(344, "TEST COPY")
     commands.extend([f'QRCODE 400,54,M,4,A,0,"{qr}"', "PRINT 1,1"])
-    return ("\r\n".join(commands) + "\r\n").encode("ascii")
+    return ("\r\n".join(commands) + "\r\n").encode("cp1252")
 
 
 def main() -> None:

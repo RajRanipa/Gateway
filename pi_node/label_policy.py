@@ -7,10 +7,7 @@ def should_print_label(result: dict) -> bool:
     first response that reached the Pi after the backend completed an earlier
     request, so jobId-based local deduplication is the authoritative safeguard.
     """
-    # print(
-    #     "❇️ just test for results:\n",
-    #     json.dumps(result, indent=2, default=str)
-    # )
+    
     if not isinstance(result, dict):
         return False
     if result.get("accepted") is not True or result.get("retryable") is True:

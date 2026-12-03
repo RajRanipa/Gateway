@@ -8,6 +8,27 @@ from typing import Iterable
 from utility.time_utils import utc_now_iso
 
 
+LABEL_PRINT_JOBS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS label_print_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL UNIQUE,
+    gateway_record_id TEXT NOT NULL,
+    serial_no TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN (
+        'PENDING', 'PRINTING', 'SUBMITTED', 'PRINTED', 'FAILED', 'NEEDS_REVIEW'
+    )),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    printed_at TEXT,
+    submitted_at TEXT,
+    next_retry_at TEXT,
+    auto_print INTEGER NOT NULL DEFAULT 1 CHECK(auto_print IN (0, 1))
+)
+"""
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db_path, timeout=10.0)
@@ -30,7 +51,7 @@ def init_db(db_path: Path) -> None:
     con = connect(db_path)
     try:
         con.executescript(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 unique_key TEXT NOT NULL UNIQUE,
@@ -64,19 +85,7 @@ def init_db(db_path: Path) -> None:
                 v TEXT
             );
 
-            CREATE TABLE IF NOT EXISTS label_print_jobs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL UNIQUE,
-                gateway_record_id TEXT NOT NULL,
-                serial_no TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'PENDING'
-                    CHECK(status IN ('PENDING', 'PRINTING', 'PRINTED', 'FAILED')),
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                printed_at TEXT
-            );
+            {LABEL_PRINT_JOBS_SCHEMA};
             """
         )
 

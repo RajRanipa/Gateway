@@ -1,0 +1,22 @@
+[Unit]
+Description=Orient ERP gateway USB label printer
+After=pi-gateway-sender.service
+
+[Service]
+Type=simple
+User=raj_pi_8616
+Group=raj_pi_8616
+SupplementaryGroups=lp
+WorkingDirectory=/home/raj_pi_8616/gateway
+EnvironmentFile=/etc/default/pi-gateway
+ExecStart=/home/raj_pi_8616/gateway/venv/bin/python -u -m printer_worker.printer_service run
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/raj_pi_8616/gateway/state
+
+[Install]
+WantedBy=multi-user.target

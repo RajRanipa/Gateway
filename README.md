@@ -86,7 +86,44 @@ Before a production row is marked `SENT`, every valid `READY` label is stored
 in the local SQLite `label_print_jobs` queue. `job_id` is unique, so a backend
 `DUPLICATE` acknowledgement can safely recover a response lost in transit while
 repeated responses cannot queue the same physical label twice. A printer worker
-can later consume only `PENDING` jobs and mark them `PRINTED` after confirmation.
+claims new `PENDING` jobs and sends one label using the same layout as the preview.
+
+## Automatic USB labels
+
+The printer service uses the gateway queue and the TSC printer at `/dev/usb/lp0`.
+It defaults to 75 × 48 mm stock with a 3 mm gap. If needed, set
+`GATEWAY_PRINTER_DEVICE` or `GATEWAY_PRINTER_GAP_MM` in `/etc/default/pi-gateway`.
+The service starts in the `lp` group for access to the printer device.
+
+Once this version is on the Pi, enable the service from `~/gateway`:
+
+```bash
+sudo install -m 0644 systemd/pi-gateway-printer.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pi-gateway-printer.service
+sudo journalctl -u pi-gateway-printer.service -f
+```
+
+The first start holds existing pending labels (`auto_print=0`). Produce one new
+roll to test automatic printing. Later restarts resume any new labels that were
+queued during an outage. If the printer is unavailable before sending, the job
+stays `PENDING` with its saved payload, last error, and next retry time. A
+completed USB transfer is recorded as `SUBMITTED`. An interrupted transfer is
+recorded as `NEEDS_REVIEW` so it can be checked before sending another copy.
+`FAILED` indicates malformed data that could not be rendered.
+
+```bash
+sqlite3 -readonly state/queue.db \
+  "SELECT job_id,status,attempts,auto_print,next_retry_at,last_error FROM label_print_jobs ORDER BY id DESC LIMIT 15;"
+```
+
+After checking the printer for a selected job, use `confirm` if the label came
+out or `retry` if it is missing. `retry` also releases one held older job.
+
+```bash
+venv/bin/python -m printer_worker.printer_service --db state/queue.db confirm 'SERIAL_LABEL:YOUR_SERIAL'
+venv/bin/python -m printer_worker.printer_service --db state/queue.db retry 'SERIAL_LABEL:YOUR_SERIAL'
+```
 
 ## Operational checks
 

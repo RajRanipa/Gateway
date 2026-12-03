@@ -20,8 +20,12 @@ def label_text(value: str, width: int) -> str:
     return value if len(value) <= width else value[:width - 3].rstrip() + "..."
 
 
-def render_test_label(job: dict, gap: Decimal) -> bytes:
-    if not gap.is_finite() or not Decimal("0.1") <= gap <= Decimal("25.4"):
+def valid_gap(gap: Decimal) -> bool:
+    return gap.is_finite() and Decimal("0.1") <= gap <= Decimal("25.4")
+
+
+def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
+    if not valid_gap(gap):
         raise ValueError("Gap must be between 0.1 and 25.4 mm")
     if job["schemaVersion"] != "1.0" or job["template"] != "BLANKET_ROLL_TRACE_V1":
         raise ValueError("Unsupported label template")
@@ -54,22 +58,41 @@ def render_test_label(job: dict, gap: Decimal) -> bytes:
     text(68, data["productName"])
     text(103, serial_no, font=3, width=21)
     text(146, f'SKU: {data["sku"]}')
-    text(176, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
-    text(206, made_at.strftime("Made: %d %b %y %H:%M IST"))
 
     specs = {spec["code"]: spec["value"] for spec in data.get("specifications", [])}
-    # Two columns below the QR code, including its clear margin.
-    for code, label, x, y in (
-        ("classification_temperature", "Temperature", 32, 244),
-        ("density", "Density", 312, 244),
-        ("length", "Length", 32, 274),
-        ("width", "Width", 312, 274),
-        ("thickness", "Thickness", 32, 304),
-    ):
-        if specs.get(code):
-            text(y, f"{label}: {specs[code]}", x=x, width=22)
+    temperature = specs.get("classification_temperature")
+    if temperature:
+        temperature = re.sub(r"\s*[°˚]\s*[cC]\b|\s*℃", "°C", temperature)
+        text(176, f"Temperature: {temperature}")
 
-    text(344, "TEST COPY")
+    density = specs.get("density")
+    if density:
+        density = re.sub(r"\s*kg\s*/\s*m\s*(?:³|\^?3)\s*$", " kg/m³", density)
+        if density.endswith("³"):
+            base = label_text(f"Density: {density[:-1]}", 24)
+            text(206, base)
+            # Use a raised, full 8x12 font-1 digit for a clearer exponent.
+            text(205, "3", x=32 + 14 * len(base), font=1)
+        else:
+            text(206, f"Density: {density}")
+
+    dimensions = [specs.get(key) for key in ("length", "width", "thickness")]
+    if all(dimensions):
+        if all(
+            re.fullmatch(r"\s*[0-9]+(?:\.[0-9]+)?\s*(?:mm)?\s*", value, re.I)
+            for value in dimensions
+        ):
+            dimensions = [
+                re.sub(r"\s*mm\s*$", "", value, flags=re.I).strip() for value in dimensions
+            ]
+            text(244, f"Size: {' x '.join(dimensions)} mm", width=38)
+        else:
+            text(244, f"Size: {' x '.join(dimensions)}", width=38)
+
+    text(274, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
+    text(304, made_at.strftime("Made at: %d %b %y %H:%M IST"), width=38)
+    if test_copy:
+        text(344, "TEST COPY")
     commands.extend([f'QRCODE 400,54,M,4,A,0,"{qr}"', "PRINT 1,1"])
     return ("\r\n".join(commands) + "\r\n").encode("cp1252")
 
@@ -92,7 +115,7 @@ def main() -> None:
         job = json.loads(row[0])
         if job["jobId"] != args.job_id:
             parser.error("Stored payload job ID does not match the queue entry")
-        output = render_test_label(job, args.gap_mm)
+        output = render_label(job, args.gap_mm, test_copy=True)
     except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
     sys.stdout.buffer.write(output)

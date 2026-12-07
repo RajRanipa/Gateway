@@ -16,7 +16,7 @@ from storage.label_queue import claim_print_job, prepare_print_queue, resolve_pr
 def label_job(serial="2021666972747207"):
     return {
         "schemaVersion": "1.0",
-        "template": "BLANKET_ROLL_TRACE_V1",
+        "template": "BLANKET_ROLL_BARCODE_V1",
         "jobId": f"SERIAL_LABEL:{serial}",
         "data": {
             "manufacturerName": "OCFL", "productName": "orewool blanket",
@@ -31,7 +31,7 @@ def label_job(serial="2021666972747207"):
                 {"code": "thickness", "value": "25 mm"},
             ],
         },
-        "qr": {"value": f"https://erp.example.test/trace/{serial}"},
+        "barcode": {"format": "CODE_128", "value": serial},
     }
 
 
@@ -55,11 +55,22 @@ class PrinterTests(unittest.TestCase):
         fields = ["SKU:", "Temperature: 1260°C", "Density: 64 kg/m", "Size: 7300 x 610 x 25 mm",
                   "Weight: 5.00 kg", "Made at: 10 Oct 26 15:44 IST"]
         self.assertEqual(sorted(fields, key=label.index), fields)
-        self.assertRegex(label, r'TEXT \d+,205,"1",0,1,1,"3"')
+        self.assertRegex(label, r'TEXT \d+,134,"1",0,1,1,"3"')
         self.assertNotIn("hidden-lot", label)
         self.assertNotIn("TEST COPY", label)
         self.assertEqual(label.count("\r\nPRINT 1,1\r\n"), 1)
         self.assertIn(b"TEST COPY", render_label(self.job, self.gap, test_copy=True))
+        self.assertIn('BARCODE 115,250,"128",73,0,0,3,3,"2021666972747207"', label)
+        self.assertNotIn("QRCODE", label)
+        self.assertNotIn("https://", label)
+
+    def test_older_queued_labels_use_barcode_and_new_payloads_must_match_serial(self):
+        with self.assertRaises(ValueError):
+            render_label({**self.job, "barcode": {"format": "CODE_128", "value": "0000000000000000"}}, self.gap)
+        legacy = {**self.job, "template": "BLANKET_ROLL_TRACE_V1",
+                  "qr": {"value": "https://example.test/trace/2021666972747207"}}
+        del legacy["barcode"]
+        self.assertEqual(render_label(legacy, self.gap), render_label(self.job, self.gap))
 
     def test_legacy_queue_preserved_and_held_on_first_start(self):
         with self.db:

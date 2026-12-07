@@ -64,7 +64,7 @@ def label_result(*, storage_status="INSERTED", serial_no="7310585483169850"):
             "schemaVersion": "1.0",
             "jobId": f"SERIAL_LABEL:{serial_no}",
             "kind": "SERIAL_LABEL",
-            "template": "BLANKET_ROLL_TRACE_V1",
+            "template": "BLANKET_ROLL_BARCODE_V1",
             "copies": 1,
             "data": {
                 "manufacturerName": "OCFL",
@@ -76,11 +76,10 @@ def label_result(*, storage_status="INSERTED", serial_no="7310585483169850"):
                 "manufacturedAt": "2026-10-06T10:17:15.000Z",
                 "gatewayRecordId": record_id,
             },
-            "qr": {
-                "format": "QR_CODE",
-                "value": f"https://erp.example.test/trace/{serial_no}",
+            "barcode": {
+                "format": "CODE_128",
+                "value": serial_no,
             },
-            "traceUrl": f"https://erp.example.test/trace/{serial_no}",
         },
     }
 
@@ -220,6 +219,9 @@ class DurableCaptureTests(unittest.TestCase):
 
         mismatched = label_result()
         mismatched["printJob"]["data"]["gatewayRecordId"] = "another-record"
+        self.assertFalse(should_print_label(mismatched))
+        mismatched = label_result()
+        mismatched["printJob"]["barcode"]["value"] = "0000000000000000"
         self.assertFalse(should_print_label(mismatched))
 
     def test_label_queue_uses_job_id_to_prevent_duplicate_printing(self):
@@ -453,25 +455,24 @@ class DurableCaptureTests(unittest.TestCase):
                                 "printStatus": "READY",
                                 "printJob": {
                                     "schemaVersion": "1.0",
-                                    "jobId": "SERIAL_LABEL:123",
+                                    "jobId": "SERIAL_LABEL:7310585483169850",
                                     "kind": "SERIAL_LABEL",
-                                    "template": "BLANKET_ROLL_TRACE_V1",
+                                    "template": "BLANKET_ROLL_BARCODE_V1",
                                     "copies": 1,
                                     "data": {
                                         "manufacturerName": "OCFL",
                                         "productName": "orewool blanket",
-                                        "serialNo": "123",
+                                        "serialNo": "7310585483169850",
                                         "sku": "ITEM_ORE_003",
                                         "lotNo": "GW-20261006-OK-PB",
                                         "weight": {"value": 15.4, "uom": "kg"},
                                         "manufacturedAt": "2026-10-06T10:17:15.000Z",
                                         "gatewayRecordId": "accepted-id",
                                     },
-                                    "qr": {
-                                        "format": "QR_CODE",
-                                        "value": "https://erp.example.test/trace/123",
+                                    "barcode": {
+                                        "format": "CODE_128",
+                                        "value": "7310585483169850",
                                     },
-                                    "traceUrl": "https://erp.example.test/trace/123",
                                 },
                             }
                         ]
@@ -495,7 +496,21 @@ class DurableCaptureTests(unittest.TestCase):
         self.assertEqual(result.accepted_record_ids, {"accepted-id"})
         self.assertEqual(result.retryable_record_ids, {"missing-id"})
         self.assertEqual(len(result.print_jobs), 1)
-        self.assertEqual(result.print_jobs[0]["jobId"], "SERIAL_LABEL:123")
+        self.assertEqual(result.print_jobs[0]["jobId"], "SERIAL_LABEL:7310585483169850")
+        self.assertEqual(post.call_args.kwargs["json"]["labelFormat"], "CODE_128")
+
+    @patch("pi_node.api_client._session.post")
+    def test_mismatched_ready_barcode_leaves_production_event_pending(self, post):
+        result = label_result()
+        result["printJob"]["barcode"]["value"] = "0000000000000000"
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"data": {"recordResults": [result]}}
+        delivery = post_batch([
+            {"payload": json.dumps({**SNAPSHOT, "recordId": result["recordId"]})}
+        ])
+        self.assertEqual(delivery.accepted_record_ids, set())
+        self.assertEqual(delivery.retryable_record_ids, {result["recordId"]})
+        self.assertEqual(delivery.print_jobs, ())
 
     @patch("pi_node.api_client._session.post")
     def test_unrecognized_2xx_response_never_deletes_local_rows(self, post):

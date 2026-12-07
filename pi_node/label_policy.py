@@ -1,4 +1,25 @@
-import json
+import re
+
+BARCODE_FORMAT = "CODE_128"
+
+
+def label_serial(job: dict) -> str | None:
+    """Read the printable serial, including from a previously queued template."""
+    if job.get("schemaVersion") != "1.0":
+        return None
+    data = job.get("data")
+    serial = data.get("serialNo") if isinstance(data, dict) else None
+    if not isinstance(serial, str) or not re.fullmatch(r"[0-9]{16}", serial):
+        return None
+    template = job.get("template")
+    if template == "BLANKET_ROLL_TRACE_V1":
+        # Never print or dereference the URL from a legacy job.
+        return serial
+    barcode = job.get("barcode")
+    if template == "BLANKET_ROLL_BARCODE_V1" and isinstance(barcode, dict):
+        if barcode.get("format") == BARCODE_FORMAT and barcode.get("value") == serial:
+            return serial
+    return None
 
 def should_print_label(result: dict) -> bool:
     """Return True only for a complete, printer-safe Blanket label result.
@@ -24,19 +45,14 @@ def should_print_label(result: dict) -> bool:
         return False
     if job.get("kind") != "SERIAL_LABEL":
         return False
-    if job.get("template") != "BLANKET_ROLL_TRACE_V1":
+    serial_no = label_serial(job)
+    if serial_no is None:
         return False
 
-    data = job.get("data")
-    qr = job.get("qr")
+    data = job["data"]
     job_id = str(job.get("jobId") or "")
-    serial_no = str(data.get("serialNo") or "") if isinstance(data, dict) else ""
-    weight = data.get("weight") if isinstance(data, dict) else None
-    qr_value = str(qr.get("value") or "") if isinstance(qr, dict) else ""
-    trace_url = str(job.get("traceUrl") or "")
-    gateway_record_id = (
-        str(data.get("gatewayRecordId") or "") if isinstance(data, dict) else ""
-    )
+    weight = data.get("weight")
+    gateway_record_id = str(data.get("gatewayRecordId") or "")
     try:
         weight_value = float(weight.get("value") or 0) if isinstance(weight, dict) else 0
     except (TypeError, ValueError):
@@ -52,8 +68,5 @@ def should_print_label(result: dict) -> bool:
         and isinstance(weight, dict)
         and weight_value > 0
         and weight.get("uom")
-        and qr.get("format") == "QR_CODE"
-        and qr_value.startswith("https://")
-        and qr_value == trace_url
         and gateway_record_id == str(result.get("recordId") or "")
     )

@@ -11,7 +11,7 @@ from config import (
     HTTP_READ_TIMEOUT_SEC,
     NODE_URL,
 )
-from pi_node.label_policy import should_print_label
+from pi_node.label_policy import BARCODE_FORMAT, should_print_label
 from utility.time_utils import utc_now_iso
 
 
@@ -68,6 +68,7 @@ def post_batch(rows) -> DeliveryResult:
     batch_id = _client_batch_id(records)
     payload = {
         "contractVersion": "2.0",
+        "labelFormat": BARCODE_FORMAT,
         "clientBatchId": batch_id,
         "gatewayId": GATEWAY_ID,
         "sentAt": utc_now_iso(),
@@ -148,9 +149,12 @@ def post_batch(rows) -> DeliveryResult:
         if record_id not in expected_ids:
             continue
         if result.get("accepted") is True:
-            accepted.add(record_id)
-            if should_print_label(result):
+            if result.get("printStatus") == "READY":
+                if not should_print_label(result):
+                    retryable.add(record_id)
+                    continue
                 print_jobs.append(result["printJob"])
+            accepted.add(record_id)
         elif result.get("retryable", True):
             retryable.add(record_id)
         else:

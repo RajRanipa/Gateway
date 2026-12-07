@@ -82,6 +82,14 @@ Blanket label is available only at `recordResults[].printJob` when
 The sender also understands the previous nested acknowledgement location during
 the deployment transition, but new backend responses use the compact layout.
 
+New labels encode only the 16-digit roll serial as Code 128. Update the Pi
+sender **and** printer worker before deploying the matching backend. The
+updated sender advertises `labelFormat: CODE_128` and works with the old
+backend while rolling out. It prints already-queued legacy jobs as barcodes,
+without using their trace URLs. If the backend is updated first, it refuses
+batches containing printable rolls from an old sender before storing them;
+the old sender keeps those PLC events pending and retries after upgrade.
+
 Before a production row is marked `SENT`, every valid `READY` label is stored
 in the local SQLite `label_print_jobs` queue. `job_id` is unique, so a backend
 `DUPLICATE` acknowledgement can safely recover a response lost in transit while
@@ -103,6 +111,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pi-gateway-printer.service
 sudo journalctl -u pi-gateway-printer.service -f
 ```
+
+For an existing installation, after updating the code during a safe pause,
+restart both `pi-gateway-sender.service` and `pi-gateway-printer.service`.
+Do not clear the queue, reprint already confirmed labels, or change the
+configured printer device or gap as part of the barcode switch.
 
 The first start holds existing pending labels (`auto_print=0`). Produce one new
 roll to test automatic printing. Later restarts resume any new labels that were

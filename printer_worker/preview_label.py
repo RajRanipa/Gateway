@@ -9,8 +9,8 @@ from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+from pi_node.label_policy import label_serial
 
 
 def label_text(value: str, width: int) -> str:
@@ -27,23 +27,11 @@ def valid_gap(gap: Decimal) -> bool:
 def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
     if not valid_gap(gap):
         raise ValueError("Gap must be between 0.1 and 25.4 mm")
-    if job["schemaVersion"] != "1.0" or job["template"] != "BLANKET_ROLL_TRACE_V1":
-        raise ValueError("Unsupported label template")
+    serial_no = label_serial(job)
+    if not serial_no:
+        raise ValueError("Invalid label template or missing/mismatched 16-digit serial")
 
     data = job["data"]
-    serial_no = data["serialNo"]
-    if not re.fullmatch(r"[0-9]{16}", serial_no):
-        raise ValueError("Expected a 16-digit blanket serial number")
-    qr = job["qr"]["value"]
-    trace_url = urlsplit(qr)
-    if (
-        not re.fullmatch(r'[\x21\x23-\x5b\x5d-\x7e]{1,90}', qr)
-        or trace_url.scheme != "https"
-        or not trace_url.netloc
-        or not trace_url.path.endswith(f"/trace/{serial_no}")
-    ):
-        raise ValueError("Trace URL is invalid or too long for this label layout")
-
     made_at = datetime.fromisoformat(data["manufacturedAt"].replace("Z", "+00:00"))
     if made_at.utcoffset() is None:
         raise ValueError("Manufacturing time must include a timezone")
@@ -54,27 +42,26 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
     def text(y: int, value: str, *, x: int = 32, font: int = 2, width: int = 28) -> None:
         commands.append(f'TEXT {x},{y},"{font}",0,1,1,"{label_text(value, width)}"')
 
-    text(30, data["manufacturerName"], font=3, width=21)
-    text(68, data["productName"])
-    text(103, serial_no, font=3, width=21)
-    text(146, f'SKU: {data["sku"]}')
+    text(18, data["manufacturerName"], font=3, width=32)
+    text(50, data["productName"], width=38)
+    text(79, f'SKU: {data["sku"]}', width=38)
 
     specs = {spec["code"]: spec["value"] for spec in data.get("specifications", [])}
     temperature = specs.get("classification_temperature")
     if temperature:
         temperature = re.sub(r"\s*[°˚]\s*[cC]\b|\s*℃", "°C", temperature)
-        text(176, f"Temperature: {temperature}")
+        text(107, f"Temperature: {temperature}")
 
     density = specs.get("density")
     if density:
         density = re.sub(r"\s*kg\s*/\s*m\s*(?:³|\^?3)\s*$", " kg/m³", density)
         if density.endswith("³"):
             base = label_text(f"Density: {density[:-1]}", 24)
-            text(206, base)
+            text(135, base)
             # Use a raised, full 8x12 font-1 digit for a clearer exponent.
-            text(205, "3", x=32 + 14 * len(base), font=1)
+            text(134, "3", x=32 + 14 * len(base), font=1)
         else:
-            text(206, f"Density: {density}")
+            text(135, f"Density: {density}")
 
     dimensions = [specs.get(key) for key in ("length", "width", "thickness")]
     if all(dimensions):
@@ -85,15 +72,19 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
             dimensions = [
                 re.sub(r"\s*mm\s*$", "", value, flags=re.I).strip() for value in dimensions
             ]
-            text(244, f"Size: {' x '.join(dimensions)} mm", width=38)
+            text(164, f"Size: {' x '.join(dimensions)} mm", width=38)
         else:
-            text(244, f"Size: {' x '.join(dimensions)}", width=38)
+            text(164, f"Size: {' x '.join(dimensions)}", width=38)
 
-    text(274, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
-    text(304, made_at.strftime("Made at: %d %b %y %H:%M IST"), width=38)
+    text(192, f'Weight: {weight["value"]:.2f} {weight["uom"]}')
+    text(220, made_at.strftime("Made at: %d %b %y %H:%M IST"), width=38)
+    # 16 digits auto-select Code Set C: about 369 dots at 3 dots/module.
+    # Leave clear margins and print the serial separately for manual entry.
+    commands.append(f'BARCODE 115,250,"128",73,0,0,3,3,"{serial_no}"')
+    text(333, serial_no, x=172, font=3, width=16)
     if test_copy:
-        text(344, "TEST COPY")
-    commands.extend([f'QRCODE 400,54,M,4,A,0,"{qr}"', "PRINT 1,1"])
+        text(363, "TEST COPY", font=1)
+    commands.append("PRINT 1,1")
     return ("\r\n".join(commands) + "\r\n").encode("cp1252")
 
 

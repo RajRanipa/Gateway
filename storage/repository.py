@@ -3,9 +3,11 @@ import json
 import os
 import uuid
 from pathlib import Path
+from time import monotonic
 
 from config import DATA_DIR, GATEWAY_ID, JSONL_NAME_FMT, SQLITE_PATH
 from storage.database import persist_capture
+from storage.wakeup import notify_queue
 from utility.time_utils import utc_now_iso
 
 
@@ -67,6 +69,7 @@ def save_plc_event(
         **snapshot,
         "at": captured_at,
     }
+    commit_started_at = monotonic()
     inserted, row = persist_capture(
         db_path,
         source=source,
@@ -78,6 +81,10 @@ def save_plc_event(
     )
     persisted_record = json.loads(row["payload"])
     if inserted:
+        print(f"gateway_capture_committed recordId={persisted_record['recordId']} "
+              f"source={source} sqliteMs={round((monotonic() - commit_started_at) * 1000)}",
+              flush=True)
+        notify_queue(db_path, "sender")
         try:
             _append_jsonl(persisted_record)
         except Exception as exc:

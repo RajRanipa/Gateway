@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from config import SQLITE_PATH
+from config import PRINTER_POLL_SEC, SQLITE_PATH
 from printer_worker.preview_label import render_label, valid_gap
 from storage.database import connect
 from storage.label_queue import (
@@ -25,6 +25,7 @@ from storage.label_queue import (
     prepare_print_queue,
     resolve_print_job,
 )
+from storage.wakeup import listen_for_queue, notify_queue
 
 
 LOG = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ def process_next_job(db, device: Path, gap: Decimal) -> bool:
     if row is None:
         return False
 
+    started_at = time.monotonic()
     try:
         job = json.loads(row["payload"])
         expected_job_id = f'SERIAL_LABEL:{job["data"]["serialNo"]}'
@@ -86,6 +88,10 @@ def process_next_job(db, device: Path, gap: Decimal) -> bool:
         return True
 
     try:
+        usb_started_at = time.monotonic()
+        LOG.info("gateway_label_usb_start jobId=%s recordId=%s renderMs=%d",
+                 row["job_id"], row["gateway_record_id"],
+                 round((usb_started_at - started_at) * 1000))
         send_label(device, payload)
     except PrinterUnavailable as error:
         delay = RETRY_SECONDS[min(row["attempts"] - 1, len(RETRY_SECONDS) - 1)]
@@ -98,8 +104,10 @@ def process_next_job(db, device: Path, gap: Decimal) -> bool:
         finish_print_attempt(db, row["id"], "NEEDS_REVIEW", error=str(error))
         LOG.error("%s needs a physical print check: %s", row["job_id"], error)
     else:
+        usb_ms = round((time.monotonic() - usb_started_at) * 1000)
         finish_print_attempt(db, row["id"], "SUBMITTED")
-        LOG.info("%s submitted over USB", row["job_id"])
+        LOG.info("gateway_label_usb_submitted jobId=%s recordId=%s usbMs=%d",
+                 row["job_id"], row["gateway_record_id"], usb_ms)
     return True
 
 
@@ -120,9 +128,10 @@ def run(db_path: Path, device: Path, gap: Decimal) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         prepare_print_queue(db)
         LOG.info("Watching %s for labels on %s", db_path, device)
-        while running:
-            if not process_next_job(db, device, gap):
-                time.sleep(1)
+        with listen_for_queue(db_path, "printer") as wait:
+            while running:
+                if not process_next_job(db, device, gap):
+                    wait(PRINTER_POLL_SEC)
 
 
 def main() -> None:
@@ -154,6 +163,8 @@ def main() -> None:
         with closing(connect(db_path)) as db:
             if not resolve_print_job(db, args.job_id, printed=args.command == "confirm"):
                 parser.error("Job not found or its current status does not permit this action")
+        if args.command == "retry":
+            notify_queue(db_path, "printer")
         print(f"{args.job_id}: {'PRINTED' if args.command == 'confirm' else 'PENDING'}")
 
 

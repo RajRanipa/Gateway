@@ -32,9 +32,13 @@ GATEWAY_SEND_THRESHOLD=1
 ```
 
 With `GATEWAY_SEND_THRESHOLD=1`, every completed PLC record is eligible for
-delivery immediately after the durable SQLite commit. The sender polls every
-two seconds by default. If the network or backend was unavailable, recovered
-records may still be delivered together in a small batch.
+delivery immediately after the durable SQLite commit. Capture wakes the sender
+after committing the record, and the sender wakes the printer after committing
+the label job. Both workers still poll every 0.5 s by default to pick up missed
+wake-ups and retries (`GATEWAY_SENDER_POLL_SEC`, `GATEWAY_PRINTER_POLL_SEC`).
+The wake-up sockets use the database directory. No sockets carry records or
+labels. If the network or backend was unavailable, recovered records may
+still be delivered together in a small batch.
 
 Protect it:
 
@@ -139,6 +143,29 @@ venv/bin/python -m printer_worker.printer_service --db state/queue.db retry 'SER
 ```
 
 ## Operational checks
+
+To measure one roll end to end, watch these three logs on the Pi:
+
+```bash
+journalctl -u pi-gateway-plc.service -u pi-gateway-sender.service -u pi-gateway-printer.service -o short-iso-precise -f
+```
+
+Time from placing the roll until the scale/HMI first shows a frozen, ready
+weight separately. Then match the same `recordId` from `gateway_capture_committed`, through the HTTP
+round trip (`httpMs`), queueing, and `gateway_label_usb_start`. `nodeMs` is the
+server-reported ingest time within the HTTP round trip. Render's
+`[gateway:packed-receipt-timing]` breaks out the stock transaction and the
+subsequent inventory alert check (`alertMs`), when present. Compare the USB
+start log with when the printer actually moves; a completed USB transfer is
+not proof that paper moved. Capture logs begin at PLC READY, so those logs do
+not measure the scale's settling time. Do not shorten the stability or empty
+timers without testing that the same correct weights are captured exactly once.
+
+Before commissioning, compare several normal rolls after the first (cold)
+request and separately time a first roll after idle. Confirm that each
+eligible roll posts its measured weight, consumes one bag, and prints exactly
+one Code 128 label with the recorded serial. Check that rejected rolls do not
+print and that pending records and labels still resume after a service restart.
 
 ```bash
 systemctl status pi-gateway-plc.service --no-pager

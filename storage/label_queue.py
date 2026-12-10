@@ -65,7 +65,7 @@ def claim_print_job(db: sqlite3.Connection) -> sqlite3.Row | None:
                   AND (next_retry_at IS NULL OR next_retry_at<=?)
                 ORDER BY id LIMIT 1
             )
-            RETURNING id, job_id, payload, attempts
+            RETURNING id, job_id, gateway_record_id, payload, attempts
         """, (now,)).fetchall()
     return rows[0] if rows else None
 

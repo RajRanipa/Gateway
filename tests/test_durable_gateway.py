@@ -3,8 +3,10 @@ import importlib.util
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +38,7 @@ from storage.database import (
     mark_rows_sent,
 )
 from storage.repository import save_plc_event
+from storage.wakeup import listen_for_queue, notify_queue
 
 
 SNAPSHOT = {
@@ -101,6 +104,48 @@ class FakeSnap7Client:
     @staticmethod
     def get_connected():
         return True
+
+
+class QueueWakeTests(unittest.TestCase):
+    def setUp(self):
+        short_temp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        self.db_path = Path(short_temp) / "queue.db"
+        init_db(self.db_path)
+
+    def assert_woke(self, wait):
+        start = time.monotonic()
+        wait(2)
+        self.assertLess(time.monotonic() - start, 1)
+
+    @patch("storage.repository._append_jsonl")
+    def test_committed_capture_wakes_sender_and_label_wakes_printer(self, _backup):
+        with listen_for_queue(self.db_path, "sender") as wait_sender:
+            inserted, record, _ = save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+            self.assertTrue(inserted)
+            self.assert_woke(wait_sender)
+
+        ready = label_result()
+        ready["printJob"]["data"]["gatewayRecordId"] = record["recordId"]
+        delivery = DeliveryResult(frozenset({record["recordId"]}), frozenset(), {},
+                                  print_jobs=(ready["printJob"],))
+        with (
+            listen_for_queue(self.db_path, "printer") as wait_printer,
+            patch("pi_node.sender.post_batch", return_value=delivery),
+        ):
+            self.assertTrue(send_eligible_once(self.db_path, force=True))
+            self.assert_woke(wait_printer)
+        with closing(connect(self.db_path)) as db:
+            payload = json.loads(db.execute("SELECT payload FROM label_print_jobs").fetchone()[0])
+            self.assertEqual(payload["barcode"], ready["printJob"]["barcode"])
+
+    def test_lost_signal_does_not_stop_fallback_timeout(self):
+        notify_queue(self.db_path, "sender")  # No listener yet.
+        with listen_for_queue(self.db_path, "sender") as wait:
+            start = time.monotonic()
+            wait(.1)
+            self.assertGreaterEqual(time.monotonic() - start, .09)
+            notify_queue(self.db_path, "sender")
+            self.assert_woke(wait)
 
 
 def put_int16(block, offset, value):
@@ -441,6 +486,7 @@ class DurableCaptureTests(unittest.TestCase):
         class Response:
             status_code = 200
             text = ""
+            headers = {"Server-Timing": "gateway_ingest;dur=42, app;dur=43"}
 
             @staticmethod
             def json():
@@ -504,6 +550,7 @@ class DurableCaptureTests(unittest.TestCase):
         result = label_result()
         result["printJob"]["barcode"]["value"] = "0000000000000000"
         post.return_value.status_code = 200
+        post.return_value.headers = {}
         post.return_value.json.return_value = {"data": {"recordResults": [result]}}
         delivery = post_batch([
             {"payload": json.dumps({**SNAPSHOT, "recordId": result["recordId"]})}
@@ -517,6 +564,7 @@ class DurableCaptureTests(unittest.TestCase):
         class Response:
             status_code = 200
             text = ""
+            headers = {}
 
             @staticmethod
             def json():

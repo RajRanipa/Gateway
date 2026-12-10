@@ -10,6 +10,7 @@ from config import (
 )
 from pi_node.sender import send_eligible_once
 from storage.database import init_db, prune_sent
+from storage.wakeup import listen_for_queue
 
 
 def run() -> None:
@@ -25,18 +26,20 @@ def run() -> None:
         f"prunedSent={deleted}",
         flush=True,
     )
-    send_eligible_once(SQLITE_PATH, force=True)
-
-    while True:
-        try:
-            send_eligible_once(SQLITE_PATH)
-            time.sleep(SENDER_POLL_SEC)
-        except KeyboardInterrupt:
-            print("gateway_sender_stopped", flush=True)
-            return
-        except Exception as exc:
-            print(f"gateway_sender_error error={exc}", flush=True)
-            time.sleep(SENDER_POLL_SEC)
+    with listen_for_queue(SQLITE_PATH, "sender") as wait:
+        force = True
+        while True:
+            try:
+                drain = send_eligible_once(SQLITE_PATH, force=force)
+                force = False
+                if not drain:
+                    wait(SENDER_POLL_SEC)
+            except KeyboardInterrupt:
+                print("gateway_sender_stopped", flush=True)
+                return
+            except Exception as exc:
+                print(f"gateway_sender_error error={exc}", flush=True)
+                time.sleep(max(SENDER_POLL_SEC, 0.1))
 
 
 if __name__ == "__main__":

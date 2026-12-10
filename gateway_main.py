@@ -49,9 +49,11 @@ def run() -> None:
                 if state != READY:
                     continue
 
+                ready_at = time.monotonic()
                 snapshot = plc.read_ready_snapshot(source)
                 validate_snapshot(source, snapshot)
                 inserted, record, key = save_plc_event(source, snapshot)
+                saved_at = time.monotonic()
 
                 # Both new and replayed rows are durably present. ACKing a replay
                 # is required to recover from a process crash after SQLite commit.
@@ -61,7 +63,10 @@ def run() -> None:
                 print("------------------------------------------------------")
                 print(
                     f"{action} source={source} recordId={record['recordId']} "
-                    f"weightKg={record['weight']} key={key}"
+                    f"weightKg={record['weight']} key={key} "
+                    f"readyToSavedMs={round((saved_at - ready_at) * 1000)} "
+                    f"savedToPlcAckMs={round((time.monotonic() - saved_at) * 1000)}",
+                    flush=True,
                 )
                 print(record)
 

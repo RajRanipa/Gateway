@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from config import (
     DELIVERY_LEASE_SECONDS,
@@ -22,6 +23,7 @@ from storage.database import (
     release_lease,
     schedule_rows_retry,
 )
+from storage.wakeup import notify_queue
 
 _last_wait_state = None
 
@@ -113,10 +115,18 @@ def send_eligible_once(db_path=SQLITE_PATH, *, force: bool = False) -> bool:
         sqlitePath=db_path,
     )
     try:
+        started_at = monotonic()
         result = post_batch(rows)
-        print("result.print_jobs -> ")
-        print(result.print_jobs)
-        queued_print_jobs = enqueue_label_print_jobs(db_path, result.print_jobs)
+        http_ms = round((monotonic() - started_at) * 1000)
+        print_queue_started_at = monotonic()
+        queued_print_jobs = (
+            enqueue_label_print_jobs(db_path, result.print_jobs) if result.print_jobs else []
+        )
+        if queued_print_jobs:
+            _log("gateway_labels_queued", recordIds=record_ids,
+                 jobIds=",".join(queued_print_jobs),
+                 queueMs=round((monotonic() - print_queue_started_at) * 1000))
+            notify_queue(db_path, "printer")
         accepted_rows = [
             int(by_record_id[record_id]["id"])
             for record_id in result.accepted_record_ids
@@ -158,6 +168,8 @@ def send_eligible_once(db_path=SQLITE_PATH, *, force: bool = False) -> bool:
         release_lease(db_path, lease_token)
         _log(
             "gateway_delivery_result",
+            recordIds=record_ids,
+            httpMs=http_ms,
             accepted=len(accepted_rows),
             retry=len(retry_rows),
             quarantined=len(quarantined_rows),

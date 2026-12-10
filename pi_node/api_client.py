@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 import requests
@@ -108,11 +109,14 @@ def post_batch(rows) -> DeliveryResult:
     except ValueError:
         body = None
 
+    node_timing = re.search(r"(?:^|,\s*)gateway_ingest;dur=([0-9.]+)",
+                            response.headers.get("Server-Timing", ""))
     print(
         "gateway_http_response "
         f"batchId={batch_id} "
         f"status={response.status_code} "
-        f"bodyType={'json' if isinstance(body, dict) else 'non-json'}",
+        f"bodyType={'json' if isinstance(body, dict) else 'non-json'} "
+        f"nodeMs={node_timing.group(1) if node_timing else 'unavailable'}",
         flush=True,
     )
 

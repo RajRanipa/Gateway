@@ -560,6 +560,23 @@ class DurableCaptureTests(unittest.TestCase):
         self.assertEqual(delivery.print_jobs, ())
 
     @patch("pi_node.api_client._session.post")
+    def test_saved_row_only_waits_for_label_while_automatic_recovery_is_pending(self, post):
+        post.return_value.status_code = 200
+        post.return_value.headers = {}
+        result = {"recordId": "saved-row", "accepted": True, "printStatus": "PENDING",
+                  "awaitingRecoveredLabel": True}
+        post.return_value.json.return_value = {"data": {"recordResults": [result]}}
+        rows = [{"payload": json.dumps({**SNAPSHOT, "recordId": "saved-row"})}]
+        delivery = post_batch(rows)
+        self.assertEqual(delivery.retryable_record_ids, {"saved-row"})
+        self.assertFalse(delivery.accepted_record_ids)
+        self.assertEqual(delivery.print_jobs, ())
+        result.pop("awaitingRecoveredLabel")
+        delivery = post_batch(rows)
+        self.assertFalse(delivery.retryable_record_ids)
+        self.assertEqual(delivery.accepted_record_ids, {"saved-row"})
+
+    @patch("pi_node.api_client._session.post")
     def test_unrecognized_2xx_response_never_deletes_local_rows(self, post):
         class Response:
             status_code = 200

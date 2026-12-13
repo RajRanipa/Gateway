@@ -153,6 +153,12 @@ def post_batch(rows) -> DeliveryResult:
         if record_id not in expected_ids:
             continue
         if result.get("accepted") is True:
+            if (result.get("printStatus") == "PENDING"
+                    and result.get("awaitingRecoveredLabel") is True):
+                # Production is saved, but retain this idempotent row until the
+                # backend can return the recovered barcode or requires review.
+                retryable.add(record_id)
+                continue
             if result.get("printStatus") == "READY":
                 if not should_print_label(result):
                     retryable.add(record_id)

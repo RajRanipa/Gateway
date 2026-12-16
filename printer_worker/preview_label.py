@@ -39,11 +39,18 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
     weight = data["weight"]
     commands = ["SIZE 75 mm,48 mm", f"GAP {gap:f} mm,0 mm", "DIRECTION 1", "CODEPAGE 1252", "CLS"]
 
-    def text(y: int, value: str, *, x: int = 32, font: int = 2, width: int = 28) -> None:
-        commands.append(f'TEXT {x},{y},"{font}",0,1,1,"{label_text(value, width)}"')
+    def text(
+        y: int, value: str, *, x: int = 32, font: int = 2, width: int = 28,
+        scale: tuple[int, int] = (1, 1),
+    ) -> None:
+        scale_x, scale_y = scale
+        commands.append(f'TEXT {x},{y},"{font}",0,{scale_x},{scale_y},"{label_text(value, width)}"')
 
-    text(18, data["manufacturerName"], font=3, width=32)
-    text(50, data["productName"], width=38)
+    product_name = label_text(data["productName"], 38)
+    if len(product_name) <= 17:
+        text(18, product_name, font=3, width=17, scale=(2, 2))
+    else:
+        text(18, product_name, width=38, scale=(1, 2))
     text(79, f'SKU: {data["sku"]}', width=38)
 
     specs = {spec["code"]: spec["value"] for spec in data.get("specifications", [])}

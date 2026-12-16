@@ -52,9 +52,11 @@ class PrinterTests(unittest.TestCase):
 
     def test_layout_order_and_single_copy(self):
         label = render_label(self.job, self.gap).decode("cp1252")
-        fields = ["SKU:", "Temperature: 1260°C", "Density: 64 kg/m", "Size: 7300 x 610 x 25 mm",
+        fields = ['TEXT 32,18,"3",0,2,2,"orewool blanket"', "SKU:", "Temperature: 1260°C",
+                  "Density: 64 kg/m", "Size: 7300 x 610 x 25 mm",
                   "Weight: 5.00 kg", "Made at: 10 Oct 26 15:44 IST"]
         self.assertEqual(sorted(fields, key=label.index), fields)
+        self.assertNotIn("OCFL", label)
         self.assertRegex(label, r'TEXT \d+,134,"1",0,1,1,"3"')
         self.assertNotIn("hidden-lot", label)
         self.assertNotIn("TEST COPY", label)
@@ -63,6 +65,10 @@ class PrinterTests(unittest.TestCase):
         self.assertIn('BARCODE 115,250,"128",73,0,0,3,3,"2021666972747207"', label)
         self.assertNotIn("QRCODE", label)
         self.assertNotIn("https://", label)
+
+        self.job["data"]["productName"] = "orewool blanket industrial grade"
+        longer_label = render_label(self.job, self.gap).decode("cp1252")
+        self.assertIn('TEXT 32,18,"2",0,1,2,"orewool blanket industrial grade"', longer_label)
 
     def test_older_queued_labels_use_barcode_and_new_payloads_must_match_serial(self):
         with self.assertRaises(ValueError):

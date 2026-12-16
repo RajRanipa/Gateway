@@ -107,6 +107,12 @@ It defaults to 75 × 48 mm stock with a 3 mm gap. If needed, set
 `GATEWAY_PRINTER_DEVICE` or `GATEWAY_PRINTER_GAP_MM` in `/etc/default/pi-gateway`.
 The service starts in the `lp` group for access to the printer device.
 
+The printer worker draws the product heading with the bundled Inter SemiBold
+font. After copying a label update to an existing Pi, refresh its virtual
+environment with `venv/bin/python -m pip install -r requirements.txt` before
+restarting the printer worker. The printer's built-in font serves as a fallback
+if the asset or Pillow is unavailable.
+
 Once this version is on the Pi, enable the service from `~/gateway`:
 
 ```bash

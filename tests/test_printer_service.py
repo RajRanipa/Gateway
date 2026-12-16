@@ -1,4 +1,5 @@
 import errno
+import re
 import subprocess
 import tempfile
 import unittest
@@ -50,25 +51,43 @@ class PrinterTests(unittest.TestCase):
     def get_job(self):
         return self.db.execute("SELECT * FROM label_print_jobs").fetchone()
 
+    def check_title_bitmap(self, label):
+        header = re.search(rb"\r\nBITMAP 32,18,(\d+),(\d+),0,", label)
+        self.assertIsNotNone(header)
+        row_bytes, height = (int(value) for value in header.groups())
+        self.assertLessEqual(row_bytes * 8, 536)
+        self.assertLessEqual(height, 53)
+        end = header.end() + row_bytes * height
+        pixels = label[header.end():end]
+        self.assertTrue(any(byte != 255 for byte in pixels))
+        self.assertIn(255, pixels)
+        self.assertTrue(label[end:].startswith(b"\r\nTEXT 32,79,"))
+        return pixels
+
     def test_layout_order_and_single_copy(self):
-        label = render_label(self.job, self.gap).decode("cp1252")
-        fields = ['TEXT 32,18,"ROMAN.TTF",0,16,16,"Orwool Blanket"', "SKU:", "Temperature: 1260°C",
+        label = render_label(self.job, self.gap)
+        title_pixels = self.check_title_bitmap(label)
+        fields = ["BITMAP 32,18,", "SKU:", "Temperature: 1260°C",
                   "Density: 64 kg/m", "Size: 7300 x 610 x 25 mm",
                   "Weight: 5.00 kg", "Made at: 10 Oct 26 15:44 IST"]
-        self.assertEqual(sorted(fields, key=label.index), fields)
-        self.assertNotIn("OCFL", label)
-        self.assertRegex(label, r'TEXT \d+,134,"1",0,1,1,"3"')
-        self.assertNotIn("hidden-lot", label)
-        self.assertNotIn("TEST COPY", label)
-        self.assertEqual(label.count("\r\nPRINT 1,1\r\n"), 1)
+        self.assertEqual(sorted(fields, key=lambda field: label.index(field.encode("cp1252"))), fields)
+        self.assertNotIn(b"OCFL", label)
+        self.assertRegex(label, rb'TEXT \d+,134,"1",0,1,1,"3"')
+        self.assertNotIn(b"hidden-lot", label)
+        self.assertNotIn(b"TEST COPY", label)
+        self.assertEqual(label.count(b"\r\nPRINT 1,1\r\n"), 1)
         self.assertIn(b"TEST COPY", render_label(self.job, self.gap, test_copy=True))
-        self.assertIn('BARCODE 115,250,"128",73,0,0,3,3,"2021666972747207"', label)
-        self.assertNotIn("QRCODE", label)
-        self.assertNotIn("https://", label)
+        self.assertIn(b'BARCODE 115,250,"128",73,0,0,3,3,"2021666972747207"', label)
+        self.assertNotIn(b"QRCODE", label)
+        self.assertNotIn(b"https://", label)
 
-        self.job["data"]["productName"] = "orewool blanket industrial grade"
-        longer_label = render_label(self.job, self.gap).decode("cp1252")
-        self.assertIn('TEXT 32,18,"2",0,1,2,"orewool blanket industrial grade"', longer_label)
+        self.job["data"]["productName"] = "Orwool Blanket for Industrial Applications"
+        self.assertNotEqual(self.check_title_bitmap(render_label(self.job, self.gap)), title_pixels)
+
+    def test_heading_uses_printer_font_if_inter_is_unavailable(self):
+        with patch("printer_worker.preview_label.load_title_font", return_value=None):
+            label = render_label(self.job, self.gap)
+        self.assertIn(b'TEXT 32,18,"ROMAN.TTF",0,16,16,"Orwool Blanket"', label)
 
     def test_older_queued_labels_use_barcode_and_new_payloads_must_match_serial(self):
         with self.assertRaises(ValueError):

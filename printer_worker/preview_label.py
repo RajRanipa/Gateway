@@ -2,15 +2,23 @@
 
 import argparse
 import json
+import logging
 import re
 import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from pi_node.label_policy import label_serial
+
+
+LOG = logging.getLogger(__name__)
+TITLE_SIZE_DOTS = round(16 * 203 / 72)
+TITLE_WIDTH_DOTS = 536
+TITLE_HEIGHT_DOTS = 53
 
 
 def label_text(value: str, width: int) -> str:
@@ -22,6 +30,39 @@ def label_text(value: str, width: int) -> str:
 
 def valid_gap(gap: Decimal) -> bool:
     return gap.is_finite() and Decimal("0.1") <= gap <= Decimal("25.4")
+
+
+@lru_cache(maxsize=1)
+def load_title_font():
+    try:
+        from PIL import ImageFont
+
+        path = Path(__file__).with_name("fonts") / "Inter-SemiBold.ttf"
+        return ImageFont.truetype(path, TITLE_SIZE_DOTS)
+    except (ImportError, OSError) as error:
+        LOG.warning("Inter label font unavailable, using the printer font: %s", error)
+        return None
+
+
+def inter_title(product_name: str) -> bytes | None:
+    font = load_title_font()
+    if font is None or not product_name:
+        return None
+
+    from PIL import Image, ImageDraw
+
+    left, top, right, bottom = font.getbbox(product_name)
+    while right - left > TITLE_WIDTH_DOTS or bottom - top > TITLE_HEIGHT_DOTS:
+        font = font.font_variant(size=font.size - 1)
+        left, top, right, bottom = font.getbbox(product_name)
+
+    row_bytes = (right - left + 7) // 8
+    height = bottom - top
+    image = Image.new("L", (row_bytes * 8, height), 255)
+    ImageDraw.Draw(image).text((-left, -top), product_name, font=font, fill=0)
+    # TSPL expects black bits to be 0 and white padding to be 1.
+    pixels = image.convert("1", dither=Image.Dither.NONE).tobytes()
+    return f"BITMAP 32,18,{row_bytes},{height},0,".encode("ascii") + pixels
 
 
 def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
@@ -37,7 +78,9 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
         raise ValueError("Manufacturing time must include a timezone")
     made_at = made_at.astimezone(ZoneInfo("Asia/Kolkata"))
     weight = data["weight"]
-    commands = ["SIZE 75 mm,48 mm", f"GAP {gap:f} mm,0 mm", "DIRECTION 1", "CODEPAGE 1252", "CLS"]
+    commands: list[str | bytes] = [
+        "SIZE 75 mm,48 mm", f"GAP {gap:f} mm,0 mm", "DIRECTION 1", "CODEPAGE 1252", "CLS",
+    ]
 
     def text(
         y: int, value: str, *, x: int = 32, font: int = 2, width: int = 28,
@@ -47,8 +90,10 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
         commands.append(f'TEXT {x},{y},"{font}",0,{scale_x},{scale_y},"{label_text(value, width)}"')
 
     product_name = label_text(data["productName"], 38)
-    if len(product_name) <= 17:
-        # The printer's proportional font uses a point size for its height.
+    title = inter_title(product_name)
+    if title is not None:
+        commands.append(title)
+    elif len(product_name) <= 17:
         commands.append(f'TEXT 32,18,"ROMAN.TTF",0,16,16,"{product_name}"')
     else:
         text(18, product_name, width=38, scale=(1, 2))
@@ -93,7 +138,9 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
     if test_copy:
         text(363, "TEST COPY", font=1)
     commands.append("PRINT 1,1")
-    return ("\r\n".join(commands) + "\r\n").encode("cp1252")
+    return b"\r\n".join(
+        command.encode("cp1252") if isinstance(command, str) else command for command in commands
+    ) + b"\r\n"
 
 
 def main() -> None:

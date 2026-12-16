@@ -48,7 +48,8 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
 
     product_name = label_text(data["productName"], 38)
     if len(product_name) <= 17:
-        text(18, product_name, font=3, width=17, scale=(2, 2))
+        # The printer's proportional font uses a point size for its height.
+        commands.append(f'TEXT 32,18,"ROMAN.TTF",0,16,16,"{product_name}"')
     else:
         text(18, product_name, width=38, scale=(1, 2))
     text(79, f'SKU: {data["sku"]}', width=38)

@@ -19,7 +19,7 @@ def label_job(serial="2021666972747207"):
         "template": "BLANKET_ROLL_BARCODE_V1",
         "jobId": f"SERIAL_LABEL:{serial}",
         "data": {
-            "manufacturerName": "OCFL", "productName": "orewool blanket",
+            "manufacturerName": "OCFL", "productName": "Orwool Blanket",
             "serialNo": serial, "gatewayRecordId": f"record-{serial}",
             "sku": "ITEM_ORE_001", "lotNo": "hidden-lot", "weight": {"value": 5, "uom": "kg"},
             "manufacturedAt": "2026-10-10T10:14:00Z",
@@ -52,7 +52,7 @@ class PrinterTests(unittest.TestCase):
 
     def test_layout_order_and_single_copy(self):
         label = render_label(self.job, self.gap).decode("cp1252")
-        fields = ['TEXT 32,18,"3",0,2,2,"orewool blanket"', "SKU:", "Temperature: 1260°C",
+        fields = ['TEXT 32,18,"ROMAN.TTF",0,16,16,"Orwool Blanket"', "SKU:", "Temperature: 1260°C",
                   "Density: 64 kg/m", "Size: 7300 x 610 x 25 mm",
                   "Weight: 5.00 kg", "Made at: 10 Oct 26 15:44 IST"]
         self.assertEqual(sorted(fields, key=label.index), fields)

@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -33,19 +34,29 @@ def valid_gap(gap: Decimal) -> bool:
 
 
 @lru_cache(maxsize=1)
-def load_title_font():
+def load_title_font(configured_path: str):
     try:
         from PIL import ImageFont
+    except ImportError as error:
+        LOG.warning("Pillow unavailable, using the printer font: %s", error)
+        return None
 
+    if configured_path:
+        try:
+            return ImageFont.truetype(configured_path, TITLE_SIZE_DOTS)
+        except OSError as error:
+            LOG.warning("Label font %s unavailable, trying Inter SemiBold: %s", configured_path, error)
+
+    try:
         path = Path(__file__).with_name("fonts") / "Inter-SemiBold.ttf"
         return ImageFont.truetype(path, TITLE_SIZE_DOTS)
-    except (ImportError, OSError) as error:
+    except OSError as error:
         LOG.warning("Inter label font unavailable, using the printer font: %s", error)
         return None
 
 
-def inter_title(product_name: str) -> bytes | None:
-    font = load_title_font()
+def title_bitmap(product_name: str) -> bytes | None:
+    font = load_title_font(os.environ.get("GATEWAY_LABEL_TITLE_FONT", ""))
     if font is None or not product_name:
         return None
 
@@ -90,7 +101,7 @@ def render_label(job: dict, gap: Decimal, *, test_copy: bool = False) -> bytes:
         commands.append(f'TEXT {x},{y},"{font}",0,{scale_x},{scale_y},"{label_text(value, width)}"')
 
     product_name = label_text(data["productName"], 38)
-    title = inter_title(product_name)
+    title = title_bitmap(product_name)
     if title is not None:
         commands.append(title)
     elif len(product_name) <= 17:

@@ -84,7 +84,15 @@ class PrinterTests(unittest.TestCase):
         self.job["data"]["productName"] = "Orwool Blanket for Industrial Applications"
         self.assertNotEqual(self.check_title_bitmap(render_label(self.job, self.gap)), title_pixels)
 
-    def test_heading_uses_printer_font_if_inter_is_unavailable(self):
+    def test_missing_configured_heading_font_uses_bundled_inter(self):
+        missing_path = str(Path(self.temp) / "missing-font.ttf")
+        with patch.dict("os.environ", {"GATEWAY_LABEL_TITLE_FONT": missing_path}):
+            with self.assertLogs("printer_worker.preview_label", level="WARNING") as log:
+                label = render_label(self.job, self.gap)
+        self.assertIn("trying Inter SemiBold", log.output[0])
+        self.check_title_bitmap(label)
+
+    def test_heading_uses_printer_font_if_bitmap_font_is_unavailable(self):
         with patch("printer_worker.preview_label.load_title_font", return_value=None):
             label = render_label(self.job, self.gap)
         self.assertIn(b'TEXT 32,18,"ROMAN.TTF",0,16,16,"Orwool Blanket"', label)

@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from printer_worker.preview_label import render_label
 from printer_worker.printer_service import LP_POUTPA, process_next_job, send_label
@@ -135,14 +135,36 @@ class PrinterTests(unittest.TestCase):
         self.assertTrue(job["next_retry_at"])
         self.assertIsNone(claim_print_job(self.db))
         self.assertTrue(resolve_print_job(self.db, self.job["jobId"], printed=False))
-        with patch("printer_worker.printer_service.send_label") as send:
+        with (
+            patch("printer_worker.printer_service.send_label") as send,
+            self.assertLogs("printer_worker.printer_service", "INFO") as log,
+        ):
             self.assertTrue(process_next_job(self.db, Path("/dev/null"), self.gap))
             self.assertEqual(enqueue_label_print_jobs(self.db_path, [self.job]), [])
             self.assertFalse(process_next_job(self.db, Path("/dev/null"), self.gap))
             send.assert_called_once()
+        self.assertRegex(log.output[0], r"renderMs=\d+ claimMs=\d+")
+        self.assertRegex(log.output[1], r"usbMs=\d+ statusMs=\d+")
         self.assertEqual(self.get_job()["status"], "SUBMITTED")
         self.assertTrue(resolve_print_job(self.db, self.job["jobId"], printed=True))
         self.assertEqual(self.get_job()["status"], "PRINTED")
+
+    def test_empty_printer_poll_needs_no_writer_lock(self):
+        prepare_print_queue(self.db)
+        self.db.execute("PRAGMA busy_timeout=10")
+        with closing(connect(self.db_path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            self.assertIsNone(claim_print_job(self.db))
+
+    def test_eligibility_rechecked_if_another_worker_claims_first(self):
+        prepare_print_queue(self.db)
+        self.add_job()
+        with closing(connect(self.db_path)) as other, self.db:
+            # A second connection claims the candidate between SELECT and UPDATE.
+            worker = MagicMock(wraps=self.db)
+            worker.__enter__.side_effect = lambda: claim_print_job(other)
+            self.assertIsNone(claim_print_job(worker))
+            self.assertEqual(self.get_job()["attempts"], 1)
 
     def test_uncertain_delivery_requires_review_and_survives_restart(self):
         prepare_print_queue(self.db)

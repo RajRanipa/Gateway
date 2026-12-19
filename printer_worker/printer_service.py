@@ -71,6 +71,7 @@ def send_label(device: Path, payload: bytes) -> None:
 
 
 def process_next_job(db, device: Path, gap: Decimal) -> bool:
+    claim_started_at = time.monotonic()
     row = claim_print_job(db)
     if row is None:
         return False
@@ -89,9 +90,10 @@ def process_next_job(db, device: Path, gap: Decimal) -> bool:
 
     try:
         usb_started_at = time.monotonic()
-        LOG.info("gateway_label_usb_start jobId=%s recordId=%s renderMs=%d",
+        LOG.info("gateway_label_usb_start jobId=%s recordId=%s renderMs=%d claimMs=%d",
                  row["job_id"], row["gateway_record_id"],
-                 round((usb_started_at - started_at) * 1000))
+                 round((usb_started_at - started_at) * 1000),
+                 round((started_at - claim_started_at) * 1000))
         send_label(device, payload)
     except PrinterUnavailable as error:
         delay = RETRY_SECONDS[min(row["attempts"] - 1, len(RETRY_SECONDS) - 1)]
@@ -104,10 +106,12 @@ def process_next_job(db, device: Path, gap: Decimal) -> bool:
         finish_print_attempt(db, row["id"], "NEEDS_REVIEW", error=str(error))
         LOG.error("%s needs a physical print check: %s", row["job_id"], error)
     else:
-        usb_ms = round((time.monotonic() - usb_started_at) * 1000)
+        usb_finished_at = time.monotonic()
+        usb_ms = round((usb_finished_at - usb_started_at) * 1000)
         finish_print_attempt(db, row["id"], "SUBMITTED")
-        LOG.info("gateway_label_usb_submitted jobId=%s recordId=%s usbMs=%d",
-                 row["job_id"], row["gateway_record_id"], usb_ms)
+        LOG.info("gateway_label_usb_submitted jobId=%s recordId=%s usbMs=%d statusMs=%d",
+                 row["job_id"], row["gateway_record_id"], usb_ms,
+                 round((time.monotonic() - usb_finished_at) * 1000))
     return True
 
 

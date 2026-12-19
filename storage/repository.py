@@ -1,12 +1,13 @@
 import hashlib
 import json
+import logging
 import os
 import uuid
 from pathlib import Path
 from time import monotonic
 
 from config import DATA_DIR, GATEWAY_ID, JSONL_NAME_FMT, SQLITE_PATH
-from storage.database import persist_capture
+from storage.database import SLOW_WRITE_SECONDS, persist_capture
 from storage.wakeup import notify_queue
 from utility.time_utils import utc_now_iso
 
@@ -88,9 +89,15 @@ def save_plc_event(
               f"source={source} sqliteMs={round((monotonic() - commit_started_at) * 1000)}",
               flush=True)
         notify_queue(db_path, "sender")
+        backup_started_at = monotonic()
         try:
             _append_jsonl(persisted_record)
         except Exception as exc:
             # SQLite remains authoritative and was fsynced before PLC ACK.
             print(f"WARNING jsonl_backup_failed source={source} error={exc}")
+        else:
+            elapsed = monotonic() - backup_started_at
+            if elapsed >= SLOW_WRITE_SECONDS:
+                logging.warning("gateway_jsonl_slow recordId=%s backupMs=%d",
+                                persisted_record["recordId"], round(elapsed * 1000))
     return inserted, persisted_record, str(row["unique_key"])

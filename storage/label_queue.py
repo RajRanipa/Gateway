@@ -55,18 +55,24 @@ def prepare_print_queue(db: sqlite3.Connection) -> None:
 
 def claim_print_job(db: sqlite3.Connection) -> sqlite3.Row | None:
     now = utc_now_iso()
+    # Keep empty polls read-only. Recheck eligibility in the UPDATE so
+    # competing claims and operator changes cannot send a stale candidate.
+    eligible = """
+        status='PENDING' AND auto_print=1
+        AND (next_retry_at IS NULL OR next_retry_at<=?)
+    """
+    candidate = db.execute(
+        f"SELECT id FROM label_print_jobs WHERE {eligible} ORDER BY id LIMIT 1", (now,)
+    ).fetchone()
+    if candidate is None:
+        return None
     with db:
-        rows = db.execute("""
+        rows = db.execute(f"""
             UPDATE label_print_jobs
             SET status='PRINTING', attempts=attempts+1, next_retry_at=NULL
-            WHERE id=(
-                SELECT id FROM label_print_jobs
-                WHERE status='PENDING' AND auto_print=1
-                  AND (next_retry_at IS NULL OR next_retry_at<=?)
-                ORDER BY id LIMIT 1
-            )
+            WHERE id=? AND {eligible}
             RETURNING id, job_id, gateway_record_id, payload, attempts
-        """, (now,)).fetchall()
+        """, (candidate["id"], now)).fetchall()
     return rows[0] if rows else None
 
 

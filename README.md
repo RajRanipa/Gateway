@@ -189,10 +189,10 @@ Time from placing the roll until the scale/HMI first shows a frozen, ready
 weight separately. Then match the same `recordId` from `gateway_capture_committed`, through the HTTP
 round trip (`httpMs`), queueing, and `gateway_label_usb_start`. `nodeMs` is the
 server-reported ingest time within the HTTP round trip. Render's
-`[gateway:packed-receipt-timing]` breaks out the stock transaction and the
-subsequent inventory alert check (`alertMs`), when present. Compare the USB
-start log with when the printer actually moves; a completed USB transfer is
-not proof that paper moved. Capture logs begin at PLC READY, so those logs do
+`[gateway:packed-receipt-timing]` reports the stock transaction duration, including
+the time spent saving pending low-stock checks (`alertQueueMs`).
+Compare the USB start log with when the printer actually moves. The submission
+log follows the USB transfer and local status update. Capture logs begin at PLC READY, so those logs do
 not measure the scale's settling time. Do not shorten the stability or empty
 timers without testing that the same correct weights are captured exactly once.
 
@@ -215,6 +215,28 @@ sqlite3 state/queue.db \
 The row remains on disk for correction and controlled replay.
 SENT rows are retained indefinitely by default. Configure
 `GATEWAY_SENT_RETENTION_DAYS` only after an external backup policy is operating.
+
+### Investigating slow local storage
+
+These read-only checks can run during production from the gateway directory.
+
+```bash
+df -h state
+ls -lh state/queue.db*
+sudo journalctl -b -u pi-gateway-plc.service -u pi-gateway-sender.service -u pi-gateway-printer.service -g 'gateway_sqlite_slow|gateway_jsonl_slow|gateway_capture_committed|gateway_labels_queued|gateway_label_usb_' -o short-iso-precise -n 80 --no-pager
+```
+
+Capture, sender claim and label enqueue operations lasting at least 200 ms
+log `gateway_sqlite_slow`. `openMs` covers connection setup, `beginMs` includes
+waiting for the SQLite writer lock, and `workMs` covers the statements inside
+the transaction. Repeated high `commitMs` or `closeMs` warrants checking disk
+latency and WAL checkpoint activity. Keep `synchronous=FULL` and preserve the
+database and its WAL and SHM files.
+
+The JSONL backup runs after waking the sender and before PLC acknowledgement.
+Backups lasting at least 200 ms log `gateway_jsonl_slow` and can overlap HTTP
+delivery. On the printer, `claimMs` precedes rendering. `statusMs` measures
+saving the submission result after the USB write.
 
 ## Verification
 

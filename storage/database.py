@@ -1,11 +1,16 @@
 import json
+import logging
 import sqlite3
 import uuid
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from time import monotonic
+from typing import Iterable, Iterator
 
 from utility.time_utils import utc_now_iso
+
+SLOW_WRITE_SECONDS = 0.2
 
 
 LABEL_PRINT_JOBS_SCHEMA = """
@@ -38,6 +43,38 @@ def connect(db_path: Path) -> sqlite3.Connection:
     con.execute("PRAGMA busy_timeout=10000")
     con.execute("PRAGMA foreign_keys=ON")
     return con
+
+
+@contextmanager
+def _timed_write(db_path: Path, operation: str, context: str) -> Iterator[sqlite3.Connection]:
+    """Keep timings outside SQLite and log only slow transactions, including failures."""
+    phases = {"open": monotonic()}
+    try:
+        with closing(connect(db_path)) as con:
+            try:
+                phases["begin"] = monotonic()
+                con.execute("BEGIN IMMEDIATE")
+                phases["work"] = monotonic()
+                yield con
+                phases["commit"] = monotonic()
+                con.commit()
+            except BaseException:
+                phases["rollback"] = monotonic()
+                con.rollback()
+                raise
+            finally:
+                phases["close"] = monotonic()
+    finally:
+        end = monotonic()
+        total = end - phases["open"]
+        if total >= SLOW_WRITE_SECONDS:
+            ends = [*phases.values(), end][1:]
+            durations = " ".join(
+                f"{name}Ms={round((stop - start) * 1000)}"
+                for (name, start), stop in zip(phases.items(), ends)
+            )
+            logging.warning("gateway_sqlite_slow operation=%s %s totalMs=%d %s",
+                            operation, context, round(total * 1000), durations)
 
 
 def _column_exists(con: sqlite3.Connection, table: str, column: str) -> bool:
@@ -178,9 +215,7 @@ def persist_capture(
     When the same ready flag is reread after an ACK/network/process failure,
     return the already committed row instead of creating another product.
     """
-    con = connect(db_path)
-    try:
-        con.execute("BEGIN IMMEDIATE")
+    with _timed_write(db_path, "capture", f"source={source}") as con:
         active = con.execute(
             "SELECT * FROM capture_state WHERE source=?",
             (source,),
@@ -199,10 +234,9 @@ def persist_capture(
                 raise RuntimeError(
                     f"Capture state for {source} references a missing queue row"
                 )
-            con.commit()
             return False, row
 
-        con.execute(
+        inserted = con.execute(
             """
             INSERT INTO records (
                 unique_key, record_id, source, at, payload, status,
@@ -226,17 +260,11 @@ def persist_capture(
             """,
             (source, fingerprint, record_id, unique_key, captured_at),
         )
+        # A record_id alone is neither indexed nor unique in historical queues.
         row = con.execute(
-            "SELECT * FROM records WHERE record_id=?",
-            (record_id,),
+            "SELECT * FROM records WHERE id=?", (inserted.lastrowid,)
         ).fetchone()
-        con.commit()
         return True, row
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
 
 
 def mark_capture_acknowledged(db_path: Path, source: str) -> None:
@@ -252,12 +280,20 @@ def mark_capture_acknowledged(db_path: Path, source: str) -> None:
 
 
 def clear_capture_state(db_path: Path, source: str) -> None:
-    con = connect(db_path)
-    try:
-        con.execute("DELETE FROM capture_state WHERE source=?", (source,))
-        con.commit()
-    finally:
-        con.close()
+    with closing(connect(db_path)) as db:
+        clear_idle_source(db, source)
+
+
+def clear_idle_source(db: sqlite3.Connection, source: str) -> None:
+    # Check the committed identity on every IDLE poll, including immediately
+    # after a restart. Most polls can finish without taking the writer lock.
+    active = db.execute(
+        "SELECT unique_key FROM capture_state WHERE source=?", (source,)
+    ).fetchone()
+    if active:
+        with db:
+            db.execute("DELETE FROM capture_state WHERE source=? AND unique_key=?",
+                       (source, active["unique_key"]))
 
 
 def count_new_pending(db_path: Path) -> int:
@@ -316,6 +352,21 @@ def has_due_retry(db_path: Path) -> bool:
         con.close()
 
 
+_ELIGIBLE_PENDING = """
+    status='PENDING'
+    AND (next_retry_at IS NULL OR next_retry_at <= ?)
+    AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+"""
+
+
+def has_eligible_pending(db_path: Path) -> bool:
+    now = utc_now_iso()
+    with closing(connect(db_path)) as con:
+        return con.execute(
+            f"SELECT 1 FROM records WHERE {_ELIGIBLE_PENDING} LIMIT 1", (now, now)
+        ).fetchone() is not None
+
+
 def claim_eligible_pending(
     db_path: Path,
     *,
@@ -328,23 +379,18 @@ def claim_eligible_pending(
     lease_expires = (now + timedelta(seconds=lease_seconds)).isoformat(
         timespec="seconds"
     )
-    con = connect(db_path)
-    try:
-        con.execute("BEGIN IMMEDIATE")
+    with _timed_write(db_path, "sender_claim", f"limit={limit}") as con:
         rows = con.execute(
-            """
+            f"""
             SELECT *
             FROM records
-            WHERE status='PENDING'
-              AND (next_retry_at IS NULL OR next_retry_at <= ?)
-              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+            WHERE {_ELIGIBLE_PENDING}
             ORDER BY created_at, id
             LIMIT ?
             """,
             (now_iso, now_iso, int(limit)),
         ).fetchall()
         if not rows:
-            con.commit()
             return None, []
         ids = [int(row["id"]) for row in rows]
         placeholders = ",".join("?" for _ in ids)
@@ -360,13 +406,7 @@ def claim_eligible_pending(
             f"SELECT * FROM records WHERE id IN ({placeholders}) ORDER BY id",
             ids,
         ).fetchall()
-        con.commit()
         return lease_token, claimed
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
 
 
 def mark_rows_sent(
@@ -502,23 +542,21 @@ def kv_set(db_path: Path, key: str, value: str) -> None:
 def enqueue_label_print_jobs(db_path: Path, jobs: Iterable[dict]) -> list[str]:
     """Durably queue new label jobs, ignoring an already known identical job."""
     queued: list[str] = []
-    con = connect(db_path)
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        for job in jobs:
-            job_id = str(job.get("jobId") or "")
-            data = job.get("data") if isinstance(job.get("data"), dict) else {}
-            gateway_record_id = str(data.get("gatewayRecordId") or "")
-            serial_no = str(data.get("serialNo") or "")
-            if not job_id or not gateway_record_id or not serial_no:
-                raise ValueError("Label job identity is incomplete")
+    prepared = []
+    for job in jobs:
+        job_id = str(job.get("jobId") or "")
+        data = job.get("data") if isinstance(job.get("data"), dict) else {}
+        gateway_record_id = str(data.get("gatewayRecordId") or "")
+        serial_no = str(data.get("serialNo") or "")
+        if not job_id or not gateway_record_id or not serial_no:
+            raise ValueError("Label job identity is incomplete")
+        payload = json.dumps(job, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        prepared.append((job_id, gateway_record_id, serial_no, payload))
+    if not prepared:
+        return []
 
-            payload = json.dumps(
-                job,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
+    with _timed_write(db_path, "label_enqueue", f"recordId={prepared[0][1]}") as con:
+        for job_id, gateway_record_id, serial_no, payload in prepared:
             existing = con.execute(
                 "SELECT payload FROM label_print_jobs WHERE job_id=?",
                 (job_id,),
@@ -539,13 +577,7 @@ def enqueue_label_print_jobs(db_path: Path, jobs: Iterable[dict]) -> list[str]:
                 (job_id, gateway_record_id, serial_no, payload, utc_now_iso()),
             )
             queued.append(job_id)
-        con.commit()
         return queued
-    except Exception:
-        con.rollback()
-        raise
-    finally:
-        con.close()
 
 
 def prune_sent(db_path: Path, retention_days: int) -> int:

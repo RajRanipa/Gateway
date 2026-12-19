@@ -25,7 +25,7 @@ if importlib.util.find_spec("snap7") is None:
     snap7_stub.client = types.SimpleNamespace(Client=lambda: None)
     sys.modules["snap7"] = snap7_stub
 
-from gateway_main import validate_snapshot
+from gateway_main import run, validate_snapshot
 from pi_node.api_client import DeliveryResult, post_batch
 from pi_node.label_policy import should_print_label
 from pi_node.sender import send_eligible_once, should_send
@@ -33,6 +33,7 @@ from plc_pi.client import PLCClient
 from storage.database import (
     claim_eligible_pending,
     clear_capture_state,
+    clear_idle_source,
     connect,
     enqueue_label_print_jobs,
     init_db,
@@ -360,6 +361,108 @@ class DurableCaptureTests(unittest.TestCase):
             self.assertEqual([row["status"] for row in rows], ["PENDING", "PENDING"])
         finally:
             con.close()
+
+    def test_conflicting_job_rolls_back_whole_batch(self):
+        existing = label_result()["printJob"]
+        fresh = label_result(serial_no="9425902965883791")["printJob"]
+        enqueue_label_print_jobs(self.db_path, [existing])
+        with self.assertRaisesRegex(RuntimeError, "conflicting"):
+            enqueue_label_print_jobs(self.db_path, [fresh, {**existing, "copies": 2}])
+        with closing(connect(self.db_path)) as db:
+            jobs = db.execute("SELECT job_id FROM label_print_jobs").fetchall()
+            self.assertEqual([job["job_id"] for job in jobs], [existing["jobId"]])
+
+    def test_slow_label_queue_distinguishes_writer_wait_from_commit(self):
+        with (
+            patch("storage.database.monotonic", side_effect=[0, .01, .41, .42, .43, .44]),
+            self.assertLogs(level="WARNING") as log,
+        ):
+            enqueue_label_print_jobs(self.db_path, [label_result()["printJob"]])
+        self.assertIn("gateway_sqlite_slow operation=label_enqueue", log.output[0])
+        self.assertIn("beginMs=400 workMs=10 commitMs=10 closeMs=10", log.output[0])
+
+    @patch("storage.repository._append_jsonl")
+    def test_slow_backup_logged_separately_after_waking_sender(self, backup):
+        with (
+            patch("storage.repository.monotonic", side_effect=[0, .01, .02, .32]),
+            patch("storage.repository.notify_queue") as wake,
+            self.assertLogs(level="WARNING") as log,
+        ):
+            backup.side_effect = lambda _row: wake.assert_called_once_with(self.db_path, "sender")
+            _, record, _ = save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+        self.assertIn(f"gateway_jsonl_slow recordId={record['recordId']} backupMs=300", log.output[0])
+
+    @patch("storage.repository._append_jsonl")
+    def test_capture_returns_its_own_row_even_if_legacy_id_matches(self, _backup):
+        with closing(connect(self.db_path)) as db, db:
+            db.execute("""
+                INSERT INTO records (unique_key, record_id, at, payload, status, created_at)
+                VALUES ('old', 'same-id', '', '{}', 'SENT', '')
+            """)
+        with patch("storage.repository.uuid.uuid4", return_value="same-id"):
+            inserted, record, key = save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+        self.assertTrue(inserted)
+        self.assertEqual(record["recordId"], "same-id")
+        self.assertTrue(key.endswith(":scale-1:same-id"))
+
+    @patch("storage.repository._append_jsonl")
+    def test_idle_poll_reads_without_writer_and_sees_other_connections(self, _backup):
+        with closing(connect(self.db_path)) as db, closing(connect(self.db_path)) as writer:
+            db.execute("PRAGMA busy_timeout=10")
+            writer.execute("BEGIN IMMEDIATE")
+            clear_idle_source(db, "scale-1")
+            writer.rollback()
+            save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+            clear_idle_source(db, "scale-2")
+            self.assertEqual(writer.execute("SELECT source FROM capture_state").fetchone()[0], "scale-1")
+            clear_idle_source(db, "scale-1")
+            self.assertIsNone(writer.execute("SELECT source FROM capture_state").fetchone())
+
+    @patch("storage.repository._append_jsonl")
+    def test_startup_ready_replay_and_idle_after_reconnect(self, _backup):
+        _, original, _ = save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+        observed = []
+
+        def verify_committed(source):
+            with closing(connect(self.db_path)) as db:
+                row = db.execute(
+                    "SELECT record_id FROM capture_state WHERE source=?", (source,)
+                ).fetchone()
+                observed.append(row["record_id"])
+
+        with (
+            patch("gateway_main.SQLITE_PATH", self.db_path),
+            patch("gateway_main.PLCClient") as client,
+            patch("gateway_main.time.sleep"),
+        ):
+            plc = client.return_value
+            plc.read_states.side_effect = [
+                {"scale-1": 1}, {"scale-1": 2}, ConnectionError(),
+                {"scale-1": 0}, {"scale-1": 0}, {"scale-1": 1}, KeyboardInterrupt(),
+            ]
+            plc.read_ready_snapshot.return_value = SNAPSHOT
+            plc.acknowledge_persisted.side_effect = verify_committed
+            run()
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0], original["recordId"])
+        self.assertNotEqual(observed[0], observed[1])
+
+    @patch("storage.repository._append_jsonl")
+    def test_immediate_sender_observes_retry_dates_and_leases(self, _backup):
+        save_plc_event("scale-1", SNAPSHOT, db_path=self.db_path)
+        with (
+            patch("pi_node.sender.NODE_URL", "https://erp.example.test/gateway"),
+            patch("pi_node.sender.SEND_IF_PENDING_AT_LEAST", 1),
+            closing(connect(self.db_path)) as db,
+        ):
+            with db:
+                db.execute("UPDATE records SET next_retry_at='2999-01-01'")
+            self.assertFalse(should_send(self.db_path))
+            with db:
+                db.execute("UPDATE records SET next_retry_at='2000-01-01'")
+            self.assertTrue(should_send(self.db_path))
+            claim_eligible_pending(self.db_path, limit=5, lease_seconds=120)
+            self.assertFalse(should_send(self.db_path))
 
     @patch("storage.repository._append_jsonl")
     def test_sender_queues_label_before_marking_production_sent(self, _backup):

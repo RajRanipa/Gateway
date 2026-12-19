@@ -17,6 +17,7 @@ from storage.database import (
     count_new_pending,
     enqueue_label_print_jobs,
     has_due_retry,
+    has_eligible_pending,
     mark_rows_sent,
     oldest_new_pending_created_at,
     quarantine_rows,
@@ -55,6 +56,8 @@ def should_send(db_path=SQLITE_PATH, *, force: bool = False) -> bool:
         return False
     if force:
         return True
+    if SEND_IF_PENDING_AT_LEAST == 1:
+        return has_eligible_pending(db_path)
     if has_due_retry(db_path):
         return True
     pending = count_new_pending(db_path)

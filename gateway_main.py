@@ -1,10 +1,12 @@
 import math
 import time
+from contextlib import closing
 
 from config import PLC_CONNECT_RETRY_SEC, PLC_POLL_MS, PLC_SNAPSHOT_LAYOUT, SQLITE_PATH
 from plc_pi.client import PLCClient, READY
 from storage.database import (
-    clear_capture_state,
+    clear_idle_source,
+    connect,
     init_db,
     mark_capture_acknowledged,
 )
@@ -51,39 +53,16 @@ def run() -> None:
 
     while True:
         try:
-            plc.ensure_connected()
-            states = plc.read_states()
-
-            for source, state in states.items():
-                if state == 0:
-                    # A full 1 -> 2 -> 0 PLC cycle separates identical products.
-                    clear_capture_state(SQLITE_PATH, source)
-                    continue
-                if state != READY:
-                    continue
-
-                ready_at = time.monotonic()
-                snapshot = plc.read_ready_snapshot(source)
-                validate_snapshot(source, snapshot)
-                inserted, record, key = save_plc_event(source, snapshot)
-                saved_at = time.monotonic()
-
-                # Both new and replayed rows are durably present. ACKing a replay
-                # is required to recover from a process crash after SQLite commit.
-                plc.acknowledge_persisted(source)
-                mark_capture_acknowledged(SQLITE_PATH, source)
-                action = "✅ captured" if inserted else "❌ recovered_ack"
-                print("------------------------------------------------------")
-                print(
-                    f"{action} source={source} recordId={record['recordId']} "
-                    f"weightKg={record['weight']} key={key} "
-                    f"readyToSavedMs={round((saved_at - ready_at) * 1000)} "
-                    f"savedToPlcAckMs={round((time.monotonic() - saved_at) * 1000)}",
-                    flush=True,
-                )
-                print(record)
-
-            time.sleep(PLC_POLL_MS / 1000.0)
+            with closing(connect(SQLITE_PATH)) as state_db:
+                while True:
+                    plc.ensure_connected()
+                    for source, state in plc.read_states().items():
+                        if state == 0:
+                            # A full 1 -> 2 -> 0 PLC cycle separates identical products.
+                            clear_idle_source(state_db, source)
+                        elif state == READY:
+                            capture_ready(plc, source)
+                    time.sleep(PLC_POLL_MS / 1000.0)
         except KeyboardInterrupt:
             plc.disconnect()
             print("gateway_capture_stopped")
@@ -92,6 +71,29 @@ def run() -> None:
             print(f"gateway_capture_error error={exc}")
             plc.disconnect()
             time.sleep(PLC_CONNECT_RETRY_SEC)
+
+
+def capture_ready(plc: PLCClient, source: str) -> None:
+    ready_at = time.monotonic()
+    snapshot = plc.read_ready_snapshot(source)
+    validate_snapshot(source, snapshot)
+    inserted, record, key = save_plc_event(source, snapshot, db_path=SQLITE_PATH)
+    saved_at = time.monotonic()
+
+    # Both new and replayed rows are durably present. ACKing a replay
+    # is required to recover from a process crash after SQLite commit.
+    plc.acknowledge_persisted(source)
+    mark_capture_acknowledged(SQLITE_PATH, source)
+    action = "✅ captured" if inserted else "❌ recovered_ack"
+    print("------------------------------------------------------")
+    print(
+        f"{action} source={source} recordId={record['recordId']} "
+        f"weightKg={record['weight']} key={key} "
+        f"readyToSavedMs={round((saved_at - ready_at) * 1000)} "
+        f"savedToPlcAckMs={round((time.monotonic() - saved_at) * 1000)}",
+        flush=True,
+    )
+    print(record)
 
 
 if __name__ == "__main__":

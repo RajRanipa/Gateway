@@ -25,6 +25,7 @@ if importlib.util.find_spec("snap7") is None:
     snap7_stub.client = types.SimpleNamespace(Client=lambda: None)
     sys.modules["snap7"] = snap7_stub
 
+from gateway_main import validate_snapshot
 from pi_node.api_client import DeliveryResult, post_batch
 from pi_node.label_policy import should_print_label
 from pi_node.sender import send_eligible_once, should_send
@@ -37,7 +38,7 @@ from storage.database import (
     init_db,
     mark_rows_sent,
 )
-from storage.repository import save_plc_event
+from storage.repository import save_plc_event, snapshot_fingerprint
 from storage.wakeup import listen_for_queue, notify_queue
 
 
@@ -51,6 +52,10 @@ SNAPSHOT = {
     "weight": 7.65,
     "status": 1,
     "plcStatus": 1,
+}
+DIMENSION_SNAPSHOT = {
+    **{key: value for key, value in SNAPSHOT.items() if key != "sizeCode"},
+    "dimensions": {"length": 7300, "width": 610, "thickness": 8},
 }
 
 
@@ -239,6 +244,73 @@ class PLCLayoutTests(unittest.TestCase):
         self.assertEqual(fake.writes, [(7, 0, b"\x00\x02")])
         self.assertEqual(bytes(fake.dbs[7]), b"\x00\x02")
 
+    def test_direct_dimensions_are_decoded_on_each_scale(self):
+        for source, db, scale_no, quality in [("scale-1", 1, 1, 1), ("scale-2", 7, 2, 0)]:
+            with self.subTest(source=source):
+                block = bytearray(149)
+                put_int16(block, 0, 1)
+                put_real32(block, 118, 7.65)
+                put_int32(block, 132, 42)
+                put_int16(block, 136, 1)
+                put_int16(block, 138, 7300)
+                put_int16(block, 140, 610)
+                put_int16(block, 142, 8)
+                put_int16(block, 144, 64)
+                put_int16(block, 146, 1260)
+                block[112] = block[148] = quality
+
+                plc = PLCClient(snapshot_layout="dimensions")
+                plc.client = FakeSnap7Client({db: block})
+                snapshot = plc.read_ready_snapshot(source)
+                validate_snapshot(source, snapshot)
+
+                self.assertEqual(snapshot, {
+                    **DIMENSION_SNAPSHOT, "scaleNo": scale_no, "status": quality, "plcStatus": quality,
+                })
+                self.assertEqual(plc.client.reads, [(db, 0, 149), (db, 0, 2)])
+
+    def test_direct_et_reads_relocated_weight_and_allows_unsized_capture(self):
+        block = bytearray(32)
+        put_int16(block, 0, 1)
+        put_int32(block, 10, 9)
+        put_int16(block, 14, 5)
+        put_int16(block, 24, 1260)
+        put_real32(block, 28, 3.25)
+
+        plc = PLCClient(snapshot_layout="dimensions")
+        plc.client = FakeSnap7Client({12: block})
+        snapshot = plc.read_ready_snapshot("et")
+        validate_snapshot("et", snapshot)
+
+        self.assertEqual(snapshot, {
+            "scaleNo": 3, "eventSequence": 9, "productCode": 5,
+            "temperature": 1260, "density": 0, "weight": 3.25, "status": 0, "plcStatus": 0,
+        })
+        self.assertEqual(plc.client.reads, [(12, 0, 32), (12, 0, 2)])
+
+        for offset, value in [(16, 3650), (18, 610), (20, 25), (22, 96)]:
+            put_int16(plc.client.dbs[12], offset, value)
+        snapshot = plc.read_ready_snapshot("et")
+        validate_snapshot("et", snapshot)
+        self.assertEqual(snapshot["dimensions"], {"length": 3650, "width": 610, "thickness": 25})
+        self.assertEqual(snapshot["density"], 96)
+
+    def test_direct_dimensions_must_be_complete_for_sized_products(self):
+        snapshot = {key: value for key, value in DIMENSION_SNAPSHOT.items() if key != "dimensions"}
+        for product_code in (1, 4):
+            with self.subTest(product_code=product_code):
+                with self.assertRaisesRegex(ValueError, "invalid dimensions"):
+                    validate_snapshot("scale-1", {**snapshot, "productCode": product_code})
+
+        for dimensions in ({"length": 7300, "width": 610}, {"length": 7300, "width": 610, "thickness": -8}):
+            with self.subTest(dimensions=dimensions):
+                with self.assertRaisesRegex(ValueError, "invalid dimensions"):
+                    validate_snapshot("et", {**snapshot, "productCode": 5, "dimensions": dimensions})
+
+    def test_unknown_layout_fails_before_connecting(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported PLC_SNAPSHOT_LAYOUT"):
+            PLCClient(snapshot_layout="automatic")
+
 
 class DurableCaptureTests(unittest.TestCase):
     def setUp(self):
@@ -353,6 +425,26 @@ class DurableCaptureTests(unittest.TestCase):
             )
         finally:
             con.close()
+
+    @patch("storage.repository._append_jsonl")
+    def test_direct_replay_reuses_queued_dimensions_and_detects_edited_size(self, _backup):
+        inserted, record, _ = save_plc_event("scale-1", DIMENSION_SNAPSHOT, db_path=self.db_path)
+        duplicate, replay, _ = save_plc_event("scale-1", DIMENSION_SNAPSHOT, db_path=self.db_path)
+        self.assertTrue(inserted)
+        self.assertFalse(duplicate)
+        self.assertEqual(replay, record)
+        self.assertEqual(replay["dimensions"], DIMENSION_SNAPSHOT["dimensions"])
+        self.assertNotIn("sizeCode", replay)
+
+        edited = {**DIMENSION_SNAPSHOT, "dimensions": {"length": 7300, "width": 610, "thickness": 25}}
+        with self.assertRaisesRegex(RuntimeError, "changed while"):
+            save_plc_event("scale-1", edited, db_path=self.db_path)
+
+    def test_legacy_fingerprint_is_unchanged(self):
+        self.assertEqual(
+            snapshot_fingerprint("scale-1", SNAPSHOT),
+            "cf197cac6f6ce6fd3283cc407312c4fa3ad32db86634d31f6170c9a1373d3df9",
+        )
 
     @patch("storage.repository._append_jsonl")
     def test_one_pending_record_is_immediately_eligible_for_delivery(self, _backup):
@@ -534,7 +626,7 @@ class DurableCaptureTests(unittest.TestCase):
             },
             {
                 "payload": json.dumps(
-                    {**SNAPSHOT, "recordId": "missing-id", "at": "2026-01-01T00:00:01+00:00"}
+                    {**DIMENSION_SNAPSHOT, "recordId": "missing-id", "at": "2026-01-01T00:00:01+00:00"}
                 )
             },
         ]
@@ -543,7 +635,10 @@ class DurableCaptureTests(unittest.TestCase):
         self.assertEqual(result.retryable_record_ids, {"missing-id"})
         self.assertEqual(len(result.print_jobs), 1)
         self.assertEqual(result.print_jobs[0]["jobId"], "SERIAL_LABEL:7310585483169850")
-        self.assertEqual(post.call_args.kwargs["json"]["labelFormat"], "CODE_128")
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual(sent["labelFormat"], "CODE_128")
+        self.assertEqual(sent["contractVersion"], "2.0")
+        self.assertEqual(sent["records"], [json.loads(row["payload"]) for row in rows])
 
     @patch("pi_node.api_client._session.post")
     def test_mismatched_ready_barcode_leaves_production_event_pending(self, post):

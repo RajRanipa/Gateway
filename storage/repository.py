@@ -28,10 +28,13 @@ def snapshot_fingerprint(source: str, snapshot: dict) -> str:
         "productCode": snapshot["productCode"],
         "temperature": snapshot["temperature"],
         "density": snapshot["density"],
-        "sizeCode": snapshot["sizeCode"],
         "weight": snapshot["weight"],
         "status": snapshot["status"],
     }
+    if "sizeCode" in snapshot:
+        immutable["sizeCode"] = snapshot["sizeCode"]
+    else:
+        immutable["dimensions"] = snapshot.get("dimensions")
     return hashlib.sha256(_canonical_json(immutable).encode("utf-8")).hexdigest()
 
 

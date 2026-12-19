@@ -23,6 +23,7 @@ Create `/etc/default/pi-gateway`:
 
 ```bash
 PLC_IP=192.168.1.108
+PLC_SNAPSHOT_LAYOUT=legacy
 GATEWAY_ID=pi-gateway-1
 GATEWAY_NODE_URL=https://api.orientfibertech.com/gateway/blanket/production
 GATEWAY_KEY=replace-with-the-same-secret-used-on-render
@@ -58,6 +59,31 @@ sudo systemctl enable --now pi-gateway-sender.service
 Deploy with `rsync`, but always exclude `state/`, `data/`, `.env`, `venv/`,
 and `.git/`.
 The queue database is production data and must never be replaced by deployment.
+
+## Select the PLC snapshot layout
+
+Keep `PLC_SNAPSHOT_LAYOUT=legacy` for the PLC program that exposes `sizeCode`.
+Set `PLC_SNAPSHOT_LAYOUT=dimensions` in `/etc/default/pi-gateway` for the
+program that exposes separate length, width and thickness fields. Verify the
+PLC project matches these byte offsets before changing the setting:
+
+| Source | Length | Width | Thickness | Density | Temperature | Quality | Captured weight |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scale 1 (DB1) and Scale 2 (DB7) | 138 | 140 | 142 | 144 | 146 | 148.0 | 118 |
+| ET (DB12) | 16 | 18 | 20 | 22 | 24 | 26.0 | 28 |
+
+The `dimensions` layout sends dimensions in whole millimetres as
+`{"dimensions":{"length":7300,"width":610,"thickness":8}}`. Blanket and
+Module Strip captures require all three values. Bulk, Board and ET captures
+can leave all three at zero when the product has no dimensions. The expected
+quality for each source and the ready and persisted acknowledgement stay the
+same.
+
+Deploy a backend that accepts both formats first. Complete any in-flight
+capture and confirm all three handshake states are idle (`0`) before switching
+the PLC layout and restarting `pi-gateway-plc.service`. Retain the SQLite queue.
+It can deliver pending legacy records and new dimension records in the same
+batch, using their original record IDs.
 
 ## Required deployment order
 

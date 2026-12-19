@@ -1,7 +1,7 @@
 import math
 import time
 
-from config import PLC_CONNECT_RETRY_SEC, PLC_POLL_MS, SQLITE_PATH
+from config import PLC_CONNECT_RETRY_SEC, PLC_POLL_MS, PLC_SNAPSHOT_LAYOUT, SQLITE_PATH
 from plc_pi.client import PLCClient, READY
 from storage.database import (
     clear_capture_state,
@@ -25,16 +25,29 @@ def validate_snapshot(source: str, record: dict) -> None:
     weight = float(record["weight"])
     if not math.isfinite(weight) or weight <= 0:
         raise ValueError(f"{source}: invalid captured weight={weight}")
-    if record["productCode"] != 5:
-        for field in ("temperature", "sizeCode"):
-            if int(record[field]) <= 0:
-                raise ValueError(f"{source}: invalid {field}={record[field]}")
+    product_code = record["productCode"]
+    if product_code != 5 and int(record["temperature"]) <= 0:
+        raise ValueError(f"{source}: invalid temperature={record['temperature']}")
+
+    if "sizeCode" in record:
+        if product_code != 5 and int(record["sizeCode"]) <= 0:
+            raise ValueError(f"{source}: invalid sizeCode={record['sizeCode']}")
+        return
+
+    dimensions = record.get("dimensions")
+    if dimensions is None and product_code not in (1, 4):
+        return
+    if not isinstance(dimensions, dict) or any(
+        type(dimensions.get(field)) is not int or dimensions[field] <= 0
+        for field in ("length", "width", "thickness")
+    ):
+        raise ValueError(f"{source}: invalid dimensions={dimensions!r}; expected positive whole millimetres")
 
 
 def run() -> None:
-    init_db(SQLITE_PATH)
     plc = PLCClient()
-    print("gateway_capture_started")
+    init_db(SQLITE_PATH)
+    print(f"gateway_capture_started plcSnapshotLayout={PLC_SNAPSHOT_LAYOUT}")
 
     while True:
         try:

@@ -199,15 +199,53 @@ def init_db(db_path: Path) -> None:
         con.close()
 
 
+def _assign_packing_group(con: sqlite3.Connection, gateway_id: str, record: dict) -> None:
+    """Assign consecutive Scale 1 Blankets inside the same commit as the roll."""
+    key = "scale1_open_packing_group"
+    row = con.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+    previous = json.loads(row["v"]) if row else None
+    sequence = record["eventSequence"]
+    if previous and previous["sequence"] + 1 != sequence:
+        logging.warning("gateway_packing_sequence_gap groupId=%s previousSequence=%s currentSequence=%s",
+                        previous["groupId"], previous["sequence"], sequence)
+    if "packingTypeCode" in record:
+        # The HMI's woven bags and boxes each represent an outer pack.
+        selection_field = "packingTypeCode"
+        groupable = record[selection_field] in (2, 3, 4, 5)
+    else:
+        selection_field = "packingChoiceCode"
+        groupable = record.get(selection_field, 0) > 0
+    capacity = record.get("unitsPerPack", 0)
+    if record["productCode"] != 1 or record["status"] != 1 or not groupable or capacity <= 0:
+        if previous:
+            con.execute("DELETE FROM kv WHERE k=?", (key,))
+        return
+
+    setup = {field: record.get(field) for field in (
+        "productCode", "temperature", "density", "sizeCode", "dimensions",
+        "batchNo", selection_field, "unitsPerPack",
+    )}
+    setup["gatewayId"] = gateway_id
+    group_id = record["recordId"]
+    member = 1
+    if previous and previous["setup"] == setup and previous["sequence"] + 1 == sequence:
+        group_id = previous["groupId"]
+        member = previous["member"] + 1
+    record.update(packingGroupId=group_id, packingMemberNo=member)
+    if member == capacity:
+        con.execute("DELETE FROM kv WHERE k=?", (key,))
+    else:
+        state = {"setup": setup, "sequence": sequence, "groupId": group_id, "member": member}
+        con.execute("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", (key, json.dumps(state)))
+
+
 def persist_capture(
     db_path: Path,
     *,
     source: str,
     fingerprint: str,
-    record_id: str,
-    unique_key: str,
-    captured_at: str,
-    payload_json: str,
+    gateway_id: str,
+    record: dict,
 ) -> tuple[bool, sqlite3.Row]:
     """
     Atomically persist one PLC event and its active handshake identity.
@@ -236,6 +274,11 @@ def persist_capture(
                 )
             return False, row
 
+        if source == "scale-1":
+            _assign_packing_group(con, gateway_id, record)
+        record_id = record["recordId"]
+        captured_at = record["at"]
+        unique_key = f"{gateway_id}:{source}:{record_id}"
         inserted = con.execute(
             """
             INSERT INTO records (
@@ -248,7 +291,7 @@ def persist_capture(
                 record_id,
                 source,
                 captured_at,
-                payload_json,
+                json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                 utc_now_iso(),
             ),
         )
@@ -589,7 +632,8 @@ def prune_sent(db_path: Path, retention_days: int) -> int:
     con = connect(db_path)
     try:
         cur = con.execute(
-            "DELETE FROM records WHERE status='SENT' AND sent_at < ?",
+            """DELETE FROM records WHERE status='SENT' AND sent_at < ?
+               AND unique_key NOT IN (SELECT unique_key FROM capture_state)""",
             (cutoff,),
         )
         con.commit()

@@ -40,6 +40,8 @@ from config import (
     O_RECORD_STATUS_BYTE,
     PLC_IP,
     PLC_RACK,
+    PLC_SCALE1_HMI_PACKING_OFFSET,
+    PLC_SCALE1_PACKING_OFFSET,
     PLC_SLOT,
     PLC_SNAPSHOT_LAYOUT,
 )
@@ -152,7 +154,12 @@ class PLCClient:
         },
     }
 
-    def __init__(self, snapshot_layout: str = PLC_SNAPSHOT_LAYOUT):
+    def __init__(
+        self,
+        snapshot_layout: str = PLC_SNAPSHOT_LAYOUT,
+        scale1_packing_offset: int = PLC_SCALE1_PACKING_OFFSET,
+        scale1_hmi_packing_offset: int = PLC_SCALE1_HMI_PACKING_OFFSET,
+    ):
         layout = _SNAPSHOT_LAYOUTS.get(snapshot_layout)
         if layout is None:
             raise ValueError(
@@ -163,6 +170,19 @@ class PLCClient:
             source: {**config, **layout[config["db_layout"]]}
             for source, config in self.SOURCES.items()
         }
+        if scale1_packing_offset and scale1_hmi_packing_offset:
+            raise ValueError("Configure only one Scale 1 packing offset for the installed PLC program")
+        offset = scale1_hmi_packing_offset or scale1_packing_offset
+        if offset:
+            scale = self.sources["scale-1"]
+            if offset < scale["read_size"] or offset % 2:
+                setting = "PLC_SCALE1_HMI_PACKING_OFFSET" if scale1_hmi_packing_offset else "PLC_SCALE1_PACKING_OFFSET"
+                raise ValueError(
+                    f"{setting} must be an aligned byte offset after the Scale 1 snapshot"
+                )
+            scale["packing_offset"] = offset
+            scale["packing_field"] = "packingTypeCode" if scale1_hmi_packing_offset else "packingChoiceCode"
+            scale["read_size"] = offset + 4
         self.client = None
 
     def connect(self) -> None:
@@ -253,6 +273,12 @@ class PLCClient:
             }
             if any(dimensions.values()):
                 snapshot["dimensions"] = dimensions
+        if "packing_offset" in config and snapshot["productCode"] == 1:
+            code, units = struct.unpack_from(">hh", block, config["packing_offset"])
+            field = config["packing_field"]
+            if field == "packingTypeCode" or code or units:
+                snapshot[field] = code
+                snapshot["unitsPerPack"] = units
         if self._read_int(config["db"], O_NODEJS_READ) != READY:
             raise RuntimeError(f"{source} changed state before verification")
         return snapshot

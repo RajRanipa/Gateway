@@ -85,6 +85,89 @@ the PLC layout and restarting `pi-gateway-plc.service`. Retain the SQLite queue.
 It can deliver pending legacy records and new dimension records in the same
 batch, using their original record IDs.
 
+### Capture the two HMI packing fields on Scale 1
+
+For each good Blanket roll, the HMI selects a packing type and the number of
+individually weighed rolls in one pack. The normal selection is **Plastic Bag,
+1**. Node resolves the finished item and its active BOM. The BOM supplies the
+specific inner bag SKU and usage for each roll. The HMI operator can use the
+same five choices across products with different packaging SKUs.
+
+| `TL_Packing_Type` value | HMI selection | ERP action with an active BOM |
+| ---: | --- | --- |
+| 1 | Plastic Bag | For capacity 1, issue base packing from the BOM. |
+| 2 | Woven Bag – Branded | Match the item's branded woven option at the selected capacity. |
+| 3 | Woven Bag – Plain | Match the item's plain woven option at the selected capacity. |
+| 4 | Box – Branded | Match the item's branded box option at the selected capacity. |
+| 5 | Box – Plain | Match the item's plain box option at the selected capacity. |
+
+On the HMI, `Packing_Type` (`DB9.DBW36`) and `Nos_in_One_Packing`
+(`DB9.DBW38`) are the editable INTs in `Parametet_DB`. Both default to 1.
+Freeze these values alongside the roll's weight and recipe before enabling
+the Pi setting. This ties the label and packaging to the setup used for that
+weighing even if the operator changes the next roll's setup immediately.
+
+1. In the offline TIA project, append `Gw_PackingType` and
+   `Gw_NosInOnePacking`, in that order, as consecutive `Int` fields in the
+   standard-access `DB_Weighing_1` (DB1). Use the same retention as the frozen
+   recipe fields. Reuse an existing frozen pair if it already carries these
+   exact meanings and consecutive offsets.
+2. In `FC_Parameter_Copy_1` (FC3), add two `MOVE` instructions to the Scale 1
+   capture copy alongside its other recipe fields.
+
+   | MOVE input | MOVE output |
+   | --- | --- |
+   | `"Parametet_DB".Packing_Type` | `"DB_Weighing_1".Gw_PackingType` |
+   | `"Parametet_DB".Nos_in_One_Packing` | `"DB_Weighing_1".Gw_NosInOnePacking` |
+
+   Check the FC3 call's cross-references in the installed project. In the
+   local `RunWeighCycle1` source, `CaptureNormal` calls FC3 and then publishes
+   `NodeJS_Read_1 = 1`. If FC3 also runs cyclically in your version, put the
+   two MOVEs in the capture branch immediately before READY instead. DB1
+   must retain that pair while the Pi persists and acknowledges the record.
+3. Compile DB1 and check the absolute offset of each field. The second must
+   start two bytes after the first. In the documented dimensions layout,
+   `Gw_QualityOk` ends at `148.0`. If the compiler assigns `DB1.DBW150` and
+   `DB1.DBW152` to the two fields, set `PLC_SCALE1_HMI_PACKING_OFFSET=150`
+   in `/etc/default/pi-gateway`. For a different compiled address, enter the
+   first **DB1** byte offset from that project. Keep `PLC_SNAPSHOT_LAYOUT`
+   set to the layout already commissioned for the line.
+4. In PLCSIM, select **Box – Plain, 2**, capture one roll and hold READY.
+   Change the HMI to Plastic Bag, 1. Verify DB9 changes and DB1 still reads
+   5 and 2. Resume, clear the scale, and capture the next roll to verify the
+   new selection reaches DB1 on that roll. Check the DB7 and DB12 addresses
+   against their existing layouts.
+5. Deploy the compatible Node and Pi versions. At an empty pack boundary with
+   the handshake idle, enable the verified offset and restart the Pi capture
+   service. Keep the SQLite database across the change. During commissioning,
+   test two consecutive **Box – Plain, 2** rolls against an active BOM and
+   a unique approved plain-box option for that item and capacity.
+
+The Pi sends `packingTypeCode` and `unitsPerPack` with the captured event. For
+woven or box types with positive capacity it also assigns `packingGroupId` and
+one-based `packingMemberNo` in the same SQLite commit. Size, density,
+product, temperature, batch (when available), type, capacity, or a gap/reset in
+the Scale 1 event sequence can start a new group. A base-only or invalid
+selection interrupts the open group. Complete one physical pack at a time per
+Scale 1 stream and check the contents of an interrupted pack. Restart and
+redelivery preserve each event's original ID, selection, group, and member.
+
+In the two-roll test, each accepted roll produces one inventory receipt, one
+BOM issue and one roll label returned to the Pi. With both members posted,
+ERP issues the single approved outer box and records the packed rolls. If a
+selection has no unique match, the roll still posts with its BOM and prints,
+and the owner receives a packing alert for review. With a missing or draft-only
+BOM, inventory and label issuance wait for an active BOM. `NodeJS_Read_1 = 2`
+confirms durable Pi capture. The ERP response determines label eligibility.
+
+Existing gateways using ERP-issued option codes can keep
+`PLC_SCALE1_PACKING_OFFSET`. Its two words carry `packingChoiceCode` and
+`unitsPerPack` (option code in the high word of a packed DInt). The SKU's
+approved choices are available from `GET /gateway/products/<SKU>/packing-options`.
+Configure a single offset to select the installed encoding. Leaving both
+settings unset keeps capture compatible with PLCs that have no frozen packing
+fields. Previously queued payloads keep their original encoding.
+
 ## Required deployment order
 
 1. Deploy the updated Node.js backend.

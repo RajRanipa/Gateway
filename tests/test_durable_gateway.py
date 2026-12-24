@@ -38,6 +38,7 @@ from storage.database import (
     enqueue_label_print_jobs,
     init_db,
     mark_rows_sent,
+    prune_sent,
 )
 from storage.repository import save_plc_event, snapshot_fingerprint
 from storage.wakeup import listen_for_queue, notify_queue
@@ -312,6 +313,62 @@ class PLCLayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported PLC_SNAPSHOT_LAYOUT"):
             PLCClient(snapshot_layout="automatic")
 
+    def test_optional_frozen_packing_pair_on_scale_one(self):
+        for layout, offset, quality in [("legacy", 146, 144), ("dimensions", 150, 148)]:
+            with self.subTest(layout=layout):
+                block = bytearray(offset + 4)
+                put_int16(block, 0, 1)
+                put_int32(block, 132, 42)
+                put_int16(block, 136, 1)
+                block[quality] = 1
+                plc = PLCClient(snapshot_layout=layout, scale1_packing_offset=offset)
+                plc.client = FakeSnap7Client({1: block})
+                for code, units in [(0, 0), (103, 0), (-1, 3), (103, 3)]:
+                    put_int16(plc.client.dbs[1], offset, code)
+                    put_int16(plc.client.dbs[1], offset + 2, units)
+                    snap = plc.read_ready_snapshot("scale-1")
+                    if code or units:
+                        self.assertEqual((snap["packingChoiceCode"], snap["unitsPerPack"]), (code, units))
+                    else:
+                        self.assertNotIn("packingChoiceCode", snap)
+                        self.assertNotIn("unitsPerPack", snap)
+                put_int16(plc.client.dbs[1], 136, 4)
+                self.assertNotIn("packingChoiceCode", plc.read_ready_snapshot("scale-1"))
+                self.assertEqual(plc.client.reads[-2:], [(1, 0, offset + 4), (1, 0, 2)])
+                self.assertNotIn("packing_offset", plc.sources["scale-2"])
+                self.assertNotIn("packing_offset", plc.sources["et"])
+
+        for offset in (144, 149):
+            with self.assertRaisesRegex(ValueError, "PLC_SCALE1_PACKING_OFFSET"):
+                PLCClient(snapshot_layout="dimensions", scale1_packing_offset=offset)
+
+    def test_two_hmi_words_emit_raw_type_and_capacity_from_the_frozen_scale_one_block(self):
+        plc = PLCClient(snapshot_layout="dimensions", scale1_hmi_packing_offset=150)
+        block = bytearray(154)
+        put_int16(block, 0, 1)
+        put_int32(block, 132, 42)
+        put_int16(block, 136, 1)
+        block[148] = 1
+        plc.client = FakeSnap7Client({1: block})
+        for code, capacity in ((1, 1), (2, 1), (3, 4), (4, 2), (5, 2), (0, 0), (5, -1), (103, 2)):
+            with self.subTest(code=code, capacity=capacity):
+                put_int16(plc.client.dbs[1], 150, code)
+                put_int16(plc.client.dbs[1], 152, capacity)
+                snapshot = plc.read_ready_snapshot("scale-1")
+                self.assertEqual((snapshot["packingTypeCode"], snapshot["unitsPerPack"]), (code, capacity))
+                self.assertNotIn("packingChoiceCode", snapshot)
+                self.assertEqual(plc.client.reads[-2:], [(1, 0, 154), (1, 0, 2)])
+        put_int16(plc.client.dbs[1], 136, 4)
+        self.assertNotIn("packingTypeCode", plc.read_ready_snapshot("scale-1"))
+        for source in ("scale-2", "et"):
+            self.assertNotIn("packing_offset", plc.sources[source])
+
+    def test_packing_settings_reject_overlapping_tags_and_competing_code_schemes(self):
+        with self.assertRaisesRegex(ValueError, "PLC_SCALE1_HMI_PACKING_OFFSET"):
+            PLCClient(snapshot_layout="dimensions", scale1_hmi_packing_offset=148)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            PLCClient(scale1_packing_offset=146, scale1_hmi_packing_offset=152)
+
 
 class DurableCaptureTests(unittest.TestCase):
     def setUp(self):
@@ -550,6 +607,143 @@ class DurableCaptureTests(unittest.TestCase):
         )
 
     @patch("storage.repository._append_jsonl")
+    def test_delivery_replays_original_packing_pair_and_record_id(self, _backup):
+        selection = {**DIMENSION_SNAPSHOT, "packingChoiceCode": 101, "unitsPerPack": 2}
+        _, original, _ = save_plc_event("scale-1", selection, db_path=self.db_path)
+        inserted, replay, _ = save_plc_event("scale-1", selection, db_path=self.db_path)
+        self.assertFalse(inserted)
+        self.assertEqual(replay, original)
+        for changed in [{"packingChoiceCode": 102}, {"unitsPerPack": 3}]:
+            with self.assertRaisesRegex(RuntimeError, "changed while"):
+                save_plc_event("scale-1", {**selection, **changed}, db_path=self.db_path)
+        with closing(connect(self.db_path)) as db:
+            rows = db.execute("SELECT payload FROM records").fetchall()
+        with patch("pi_node.api_client._session.post") as send:
+            send.return_value.status_code = 503
+            send.return_value.headers = {}
+            send.return_value.json.return_value = {"message": "offline"}
+            post_batch(rows)
+            post_batch(rows)
+        for call in send.call_args_list:
+            self.assertEqual(call.kwargs["json"]["records"], [original])
+
+    @patch("storage.repository._append_jsonl")
+    def test_pack_members_survive_restarts_pruning_and_other_scales(self, _backup):
+        selection = {**DIMENSION_SNAPSHOT, "packingChoiceCode": 101, "unitsPerPack": 2}
+        def capture(sequence):
+            return save_plc_event("scale-1", {**selection, "eventSequence": sequence},
+                                  db_path=self.db_path)[1]
+
+        first = capture(42)
+        self.assertEqual(first["packingGroupId"], first["recordId"])
+        self.assertEqual(first["packingMemberNo"], 1)
+        with closing(connect(self.db_path)) as db, db:
+            db.execute("UPDATE records SET status='SENT', sent_at='2000-01-01'")
+        self.assertEqual(prune_sent(self.db_path, 1), 0)  # READY could still be replayed.
+        self.assertEqual(capture(42), first)
+        clear_capture_state(self.db_path, "scale-1")
+        self.assertEqual(prune_sent(self.db_path, 1), 1)
+        init_db(self.db_path)
+        for source, scale_no in [("scale-2", 2), ("et", 3)]:
+            _, other, _ = save_plc_event(source, {**SNAPSHOT, "scaleNo": scale_no, "status": 0},
+                                         db_path=self.db_path)
+            self.assertNotIn("packingGroupId", other)
+        second = capture(43)
+        self.assertEqual((second["packingGroupId"], second["packingMemberNo"]), (first["packingGroupId"], 2))
+        clear_capture_state(self.db_path, "scale-1")
+        third = capture(44)
+        self.assertNotEqual(third["packingGroupId"], first["packingGroupId"])
+        self.assertEqual(third["packingMemberNo"], 1)
+
+    @patch("storage.repository._append_jsonl")
+    def test_box_rolls_keep_their_original_group_through_restart_and_queue_replay(self, _backup):
+        def capture(sequence, **selection):
+            snapshot = {**DIMENSION_SNAPSHOT, "eventSequence": sequence, **selection}
+            return save_plc_event("scale-1", snapshot, db_path=self.db_path)[1]
+
+        old = capture(40, packingChoiceCode=5, unitsPerPack=2)
+        clear_capture_state(self.db_path, "scale-1")
+        first = capture(41, packingTypeCode=5, unitsPerPack=2)
+        self.assertEqual(first["packingMemberNo"], 1)
+        self.assertNotEqual(first["packingGroupId"], old["packingGroupId"])
+        init_db(self.db_path)
+        self.assertEqual(capture(41, packingTypeCode=5, unitsPerPack=2), first)
+        for other in ({"packingChoiceCode": 5, "unitsPerPack": 2},
+                      {"packingTypeCode": 4, "unitsPerPack": 2},
+                      {"packingTypeCode": 5, "unitsPerPack": 1}):
+            with self.assertRaisesRegex(RuntimeError, "changed while"):
+                capture(41, **other)
+        clear_capture_state(self.db_path, "scale-1")
+        second = capture(42, packingTypeCode=5, unitsPerPack=2)
+        self.assertEqual((second["packingGroupId"], second["packingMemberNo"]), (first["recordId"], 2))
+        with closing(connect(self.db_path)) as db:
+            rows = db.execute("SELECT payload FROM records ORDER BY id").fetchall()
+        with patch("pi_node.api_client._session.post") as send:
+            send.return_value.status_code = 503
+            send.return_value.headers = {}
+            send.return_value.json.return_value = {"message": "offline"}
+            post_batch(rows)
+        self.assertEqual(send.call_args.kwargs["json"]["records"], [old, first, second])
+
+    @patch("storage.repository._append_jsonl")
+    def test_hmi_base_bags_unknown_types_and_invalid_capacity_interrupt_an_open_pack(self, _backup):
+        sequence = 0
+        def capture(code, capacity):
+            nonlocal sequence
+            sequence += 1
+            clear_capture_state(self.db_path, "scale-1")
+            return save_plc_event("scale-1", {
+                **SNAPSHOT, "eventSequence": sequence, "packingTypeCode": code, "unitsPerPack": capacity,
+            }, db_path=self.db_path)[1]
+
+        for code, capacity in ((1, 1), (1, 2), (0, 0), (103, 2), (5, 0)):
+            first = capture(3, 4)
+            self.assertEqual(first["packingMemberNo"], 1)
+            reviewed = capture(code, capacity)
+            self.assertEqual((reviewed["packingTypeCode"], reviewed["unitsPerPack"]), (code, capacity))
+            self.assertNotIn("packingGroupId", reviewed)
+
+    @patch("storage.repository._append_jsonl")
+    def test_pack_restarts_at_setup_and_sequence_boundaries(self, _backup):
+        selection = {**SNAPSHOT, "packingChoiceCode": 101, "unitsPerPack": 4, "batchNo": "A"}
+        def capture(sequence, **changes):
+            clear_capture_state(self.db_path, "scale-1")
+            return save_plc_event("scale-1", {**selection, "eventSequence": sequence, **changes},
+                                  db_path=self.db_path)[1]
+
+        first = capture(1)
+        for sequence, changes in [(2, {"sizeCode": 2}), (3, {"density": 96}),
+                (4, {"packingChoiceCode": 102}), (5, {"unitsPerPack": 3}),
+                (6, {"batchNo": "B"}), (8, {}), (1, {})]:
+            with self.subTest(sequence=sequence, changes=changes):
+                current = capture(sequence, **changes)
+                self.assertEqual(current["packingMemberNo"], 1)
+                self.assertNotEqual(current["packingGroupId"], first["packingGroupId"])
+                first = current
+        for sequence, changes in [(2, {"productCode": 4}), (4, {"packingChoiceCode": 0, "unitsPerPack": 0}),
+                                  (6, {"packingChoiceCode": 101, "unitsPerPack": -1})]:
+            skipped = capture(sequence, **changes)
+            self.assertNotIn("packingGroupId", skipped)
+            first = capture(sequence + 1)
+            self.assertEqual(first["packingMemberNo"], 1)
+        single = capture(8, unitsPerPack=1)
+        next_single = capture(9, unitsPerPack=1)
+        self.assertNotEqual(single["packingGroupId"], next_single["packingGroupId"])
+        self.assertEqual(next_single["packingMemberNo"], 1)
+
+    @patch("storage.repository._append_jsonl")
+    def test_failed_record_insert_rolls_back_group_advance(self, _backup):
+        setup = {**SNAPSHOT, "packingChoiceCode": 101, "unitsPerPack": 2}
+        _, first, _ = save_plc_event("scale-1", setup, db_path=self.db_path)
+        clear_capture_state(self.db_path, "scale-1")
+        next_roll = {**setup, "eventSequence": setup["eventSequence"] + 1}
+        with patch("storage.repository.uuid.uuid4", return_value=first["recordId"]):
+            with self.assertRaises(sqlite3.IntegrityError):
+                save_plc_event("scale-1", next_roll, db_path=self.db_path)
+        _, second, _ = save_plc_event("scale-1", next_roll, db_path=self.db_path)
+        self.assertEqual((second["packingGroupId"], second["packingMemberNo"]), (first["packingGroupId"], 2))
+
+    @patch("storage.repository._append_jsonl")
     def test_one_pending_record_is_immediately_eligible_for_delivery(self, _backup):
         save_plc_event(
             "scale-1",
@@ -756,6 +950,20 @@ class DurableCaptureTests(unittest.TestCase):
         self.assertEqual(delivery.accepted_record_ids, set())
         self.assertEqual(delivery.retryable_record_ids, {result["recordId"]})
         self.assertEqual(delivery.print_jobs, ())
+
+    @patch("pi_node.api_client._session.post")
+    def test_unmatched_packing_prints_while_another_roll_waits_for_its_bom(self, post):
+        posted = {**label_result(), "packingGroupStatus": "REVIEW_REQUIRED"}
+        held = {"recordId": "missing-bom", "accepted": True, "inventoryStatus": "PENDING_MAPPING",
+                "printStatus": "PENDING", "printJob": None, "awaitingRecoveredLabel": True}
+        post.return_value.status_code = 200
+        post.return_value.headers = {}
+        post.return_value.json.return_value = {"data": {"recordResults": [held, posted]}}
+        rows = [{"payload": json.dumps({**SNAPSHOT, "recordId": row["recordId"]})} for row in (held, posted)]
+        delivery = post_batch(rows)
+        self.assertEqual(delivery.accepted_record_ids, {posted["recordId"]})
+        self.assertEqual(delivery.retryable_record_ids, {held["recordId"]})
+        self.assertEqual(delivery.print_jobs, (posted["printJob"],))
 
     @patch("pi_node.api_client._session.post")
     def test_saved_row_only_waits_for_label_while_automatic_recovery_is_pending(self, post):

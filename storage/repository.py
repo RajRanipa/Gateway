@@ -36,6 +36,11 @@ def snapshot_fingerprint(source: str, snapshot: dict) -> str:
         immutable["sizeCode"] = snapshot["sizeCode"]
     else:
         immutable["dimensions"] = snapshot.get("dimensions")
+    if "batchNo" in snapshot:
+        immutable["batchNo"] = snapshot["batchNo"]
+    for field in ("packingChoiceCode", "packingTypeCode", "unitsPerPack"):
+        if field in snapshot:
+            immutable[field] = snapshot[field]
     return hashlib.sha256(_canonical_json(immutable).encode("utf-8")).hexdigest()
 
 
@@ -67,7 +72,6 @@ def save_plc_event(
     fingerprint = snapshot_fingerprint(source, snapshot)
     record_id = str(uuid.uuid4())
     captured_at = utc_now_iso()
-    unique_key = f"{gateway_id}:{source}:{record_id}"
     record = {
         "recordId": record_id,
         **snapshot,
@@ -78,10 +82,8 @@ def save_plc_event(
         db_path,
         source=source,
         fingerprint=fingerprint,
-        record_id=record_id,
-        unique_key=unique_key,
-        captured_at=captured_at,
-        payload_json=_canonical_json(record),
+        gateway_id=gateway_id,
+        record=record,
     )
     persisted_record = json.loads(row["payload"])
     if inserted:

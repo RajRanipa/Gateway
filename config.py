@@ -19,6 +19,10 @@ PLC_SLOT = _int("PLC_SLOT", 1)
 PLC_CONNECT_RETRY_SEC = _float("PLC_CONNECT_RETRY_SEC", 2.0)
 PLC_POLL_MS = _int("PLC_POLL_MS", 200)
 PLC_SNAPSHOT_LAYOUT = os.getenv("PLC_SNAPSHOT_LAYOUT", "legacy").strip()
+# Configure the first byte of one commissioned type/capacity pair in Scale 1's DB.
+PLC_SCALE1_HMI_PACKING_OFFSET = _int("PLC_SCALE1_HMI_PACKING_OFFSET", 0)
+# Existing installations using ERP packing-option IDs use this setting.
+PLC_SCALE1_PACKING_OFFSET = _int("PLC_SCALE1_PACKING_OFFSET", 0)
 
 # TIA Portal DB numbers
 DB_SCALE1 = _int("PLC_DB_SCALE1", 1)
